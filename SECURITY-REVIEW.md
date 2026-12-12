@@ -10,7 +10,7 @@ DCP has had no outside cryptographic review. This file is the package for one: w
 4. **Trust (§3).** Keys pinned on first contact; a change taken only when signed by the pinned key or confirmed by the owner.
 5. **Customer identity (§4.7) and identity by reference (§4.7.1).** Signed claims, 300 s, bound to the business host; a reference bound to the agent's sealed sessions.
 6. **Receipts (§13.4).** A hybrid signature over the canonical JSON of the agent, host, tool, arguments, result and time.
-7. **Session tickets and sealed references (§4.8, 2026-12-12).** The session's keys sealed with AES-256-GCM under a day key derived by HKDF-SHA256 from the business's identity seed, carried by the agent; a verified identity sealed the same way and bound to the agent. Reads answered without a nonce record (§4.5).
+7. **Session tickets and sealed references (§4.8, 2026-12-12).** The session's keys sealed with AES-256-GCM under a random 256-bit ticket key for the hour (`t2.<hour>.…`, associated data `"dcp1 t2\n<hour>"`), shared by the business's instances and erased after 48 hours, carried by the agent; a verified identity sealed the same way and bound to the agent (`r2.`). Reads answered without a nonce record (§4.5). Until the same day the key was a day key derived from the identity seed (`t1.`); those tickets are no longer opened.
 8. **Canonical JSON (§4.6, RFC 8785).** Every signature depends on it, in three SDKs.
 9. **The three SDKs agreeing:** Go (`go/`), TypeScript (`ts/`), PHP (`php/`, hybrid only on PHP 8.1+ with `paragonie/pqcrypto_compat`).
 
@@ -22,11 +22,11 @@ DCP has had no outside cryptographic review. This file is the package for one: w
 - **Downgrade.** Classic sessions are allowed only when one side's signed document says `pq: none` or has no hybrid key. Does trust on first use leave a downgrade path we missed?
 - **GCM nonces.** Random 96-bit nonces under one key for up to 24 hours: what message budget should a session enforce?
 - **Canonical JSON across SDKs.** Any input where Go, TypeScript and PHP disagree is a signature bypass or a denial of service. The vectors hold 10 canonical cases; what classes are missing?
-- **Tickets.** Is deriving the ticket key from the identity seed (HKDF, a distinct salt and a per-day info) sound, or should a ticket key be its own secret? A day key opens a day's sessions: what does its loss expose beyond what the identity seed's loss already does? Random 96-bit nonces under one day key for every ticket of a busy business: what ticket budget per day?
+- **Tickets.** The ticket key is now its own random secret per hour, erased after 48 hours (it was derived from the identity seed until 2026-12-12). An hour key opens that hour's sessions for as long as it exists: is 48 hours of retention (tickets are accepted up to 25 hours old) the right trade? Random 96-bit nonces under one hour key for every ticket of a busy business: what ticket budget per hour?
 - **Replayed reads.** A sealed read is answered again within the clock window with no nonce record (§4.5, as RFC 8470 allows safe requests in early data). Is anything learned from a replay of a sealed read (its answer's size, timing, an effect a tool marked `read` should not have)?
 - **Side channels.** None assessed: constant-time comparisons are used where we know to, nothing more.
 
-## What we tested ourselves (2026-12-11)
+## What we tested ourselves (2026-12-11, with additions of 2026-12-12)
 
 | What | Where | Result |
 |---|---|---|
@@ -35,7 +35,10 @@ DCP has had no outside cryptographic review. This file is the package for one: w
 | Fuzzing a business's endpoint with any body, sealed or plain | `FuzzServe` in `go/oa`, 60 s | 1.9 million inputs, no panic, no 5xx |
 | Fuzzing sealed-message opening and canonical JSON | `FuzzOpen`, `FuzzCanonical` in `go/oacrypto`, 30 s each | 8.3 million and 1.6 million inputs, pass |
 | The three SDKs on the same keys, signatures, handshakes, sealed messages, canonical forms and ETags | `conformance/vectors.json`; `bun test` in `ts/`, `php tests/vectors.php` | TypeScript and PHP pass (PHP 37 of 37) |
-| A TLS-ending middlebox against DCP and the others: read, change, replay (twice), redirect | `bench/caps.go`, README «What a middlebox can do» | DCP refused all 5; UCP, ACP and MCP let 2 to 5 through |
+| A TLS-ending middlebox against DCP and the others: read, change, replay (twice), redirect | `bench/caps.go`, README «What a proxy in the middle can do» | DCP refused all 5; UCP, ACP and MCP let 2 to 5 through |
+| Strict JSON at every entry (duplicate keys, inexact integers, lone surrogates, bad UTF-8), the same cases in three SDKs | `FuzzCheckJSON` in `go/oacrypto`; `conformance/json-vectors.json` | one panic found by the fuzzer and fixed, then clean; 12 of 12 in Go, TypeScript and PHP |
+| Random hourly ticket keys: erased keys close old tickets, unknown and future hours refused | `TestTicketKeysErasedCloseOldTickets`, `TestTicketFutureAndUnknownHour` | pass |
+| Sign-in scopes, `maxAge`, key rotation and signed quotes across the three SDKs | `TestSigninScope`, `TestKeyRotation`, `TestSignedQuote`; interop with TypeScript and PHP | pass |
 
 ## What is not done
 

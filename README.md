@@ -1,296 +1,316 @@
-# DCP, the Duplex Commerce Protocol
+<div align="center">
 
-**Commerce between AI agents and online stores, in both directions, with every message sealed by post-quantum cryptography.** An open extension of MCP, under Apache-2.0.
+# DCP
 
-- **Both ways.** The agent calls the store, and the store calls the agent back, even an agent with no public address.
-- **Sealed.** Beyond TLS, every message is encrypted and authenticated end to end, with keys from a hybrid X25519 + ML-KEM-768 handshake.
-- **Post-quantum.** Hybrid key exchange and hybrid signatures (Ed25519 + ML-DSA-65). None of UCP, ACP or MCP names any.
-- **Light on a small host.** On a real WooCommerce store with one vCPU, a sealed DCP read costs the host what a plain JSON read costs (about 53 to 59 ms for every protocol: WordPress itself is most of it), and a day of a million store operations costs 16.6 CPU hours, about what plain UCP costs (16.9), against 17.2 for signed UCP and 24.0 for MCP, and leaves half UCP's database rows. [Measured](#lightness-on-a-cheap-woocommerce-host).
-- **Nothing kept per agent.** A store hands each agent its session as a sealed ticket and answers reads without remembering them, so any of its servers answers any request with nothing shared between them. With 100 requests in flight, one core answers 21,756 sealed product reads a second: 2.2 times plain MCP, 2.8 times signed UCP. [Measured](#capacity-100-requests-at-once).
-- **Built for many calls.** A session and the first call in one round trip; a retried order runs once; several dependent calls in one round trip; a signed receipt for every confirmed order.
-- **The best of UCP and ACP, too.** A quote the store signs and honours, typed totals, delivery choices, coupons, return policies, sign-in scopes and revocation, interventions, idempotency rules and JSON Schemas, all brought in on 2026-12-12 as additions that break nothing. [What DCP took](#what-dcp-took-from-ucp-and-acp).
-- **Reaches every agent.** Through the [bridge](#reach-every-agent-from-one-dcp-store), one DCP store is also a UCP (REST, MCP and A2A), ACP and plain MCP store.
-- **Three SDKs.** Go, TypeScript and PHP (WordPress and WooCommerce), all passing the same conformance vectors and tested against each other on the wire.
+### Duplex Commerce Protocol
 
-*Published as the «Open Action» draft on 2026-12-08 and completed as DCP on 2026-12-10; every identifier of the draft still works ([the name](#the-name)).*
+AI agents and online stores, talking in both directions.<br>
+Every message sealed end to end, with post-quantum keys.
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![MCP extension](https://img.shields.io/badge/MCP-2026--07--28%20extension-6f42c1)](https://modelcontextprotocol.io/specification/2026-07-28)
+[![Post-quantum](https://img.shields.io/badge/post--quantum-ML--KEM--768%20%C2%B7%20ML--DSA--65-0b7285)](#cryptography)
+[![SDKs](https://img.shields.io/badge/SDKs-Go%20%C2%B7%20TypeScript%20%C2%B7%20PHP-2ea44f)](#get-started)
+[![Outside review: not yet](https://img.shields.io/badge/outside%20review-not%20yet-orange)](SECURITY-REVIEW.md)
+
+[Specification](spec/dcp-1.0.md) · [Get started](#get-started) · [Bridge to UCP and ACP](bridge) · [Security details](#security-details)
+
+</div>
+
+---
+
+An assistant should be able to find a book for you, put it in your cart, show you the final price and place the order. A week later the store should be able to tell that same assistant the parcel has shipped. DCP is the protocol for that conversation: an extension of MCP where either side can start a call, and where nothing in between, not even a proxy that ends TLS, can read or change what they say.
+
+| | **DCP** | UCP | ACP | MCP |
+|---|:---:|:---:|:---:|:---:|
+| The store can call the agent back | ✅ the same sealed calls, both ways | webhooks | webhooks | only inside an open session |
+| …even an agent with no public address | ✅ `dcp/listen` | ❌ | ❌ | while connected |
+| Messages encrypted beyond TLS | ✅ every one | ❌ | ❌ | ❌ |
+| Post-quantum key exchange and signatures | ✅ hybrid | ❌ | ❌ | ❌ |
+| What a proxy that ends TLS can do ([5 tests](#what-a-proxy-in-the-middle-can-do)) | **0 of 5** | 2 to 4 of 5 | 3 to 4 of 5 | 5 of 5 |
+| A fake store with a valid certificate is caught | ✅ its key is pinned | ❌ | ❌ | ❌ |
+| Forward secrecy of its own | ✅ | TLS only | TLS only | TLS only |
+| State the store keeps per agent | none | none | none | a session per client |
+| A price promised before you say yes | ✅ signed quote | ✅ AP2 mandate | ❌ | ❌ |
+| Signed proof of what was agreed | ✅ every confirmed action | recommended on checkout | ❌ | ❌ |
+| You limit what an agent may do, or cut it off | ✅ scopes, `signin.revoke` | ✅ OAuth scopes | ❌ | ❌ |
+| A retried order runs once | ✅ | ✅ | ✅ | ❌ |
+| Several dependent calls in one round trip | ✅ pipelines | ❌ | ❌ | ❌ |
+| Your card stays out of the agent's hands | ✅ you pay on the store's page | ❌ payment handlers | ❌ delegated payment | no payments |
+| Product search in the protocol | ✅ | ✅ | ❌ a product feed | ❌ |
+
+<sub>From each protocol's published spec (UCP 2026-08-25, ACP 2026-04-17, MCP 2026-07-28) and from tests in this repository. ❌ means the spec doesn't have it, not that nobody could build it on top.</sub>
+
+> [!NOTE]
+> **Where the others are ahead.** UCP and ACP have the large platforms behind them; DCP runs in production between one assistant ([Sefid](https://sefid.dev)) and its stores. They let an agent pay, and DCP doesn't, on purpose. And nobody outside our team has reviewed DCP's cryptography yet.
 
 ## Contents
 
-- [Where DCP is ahead](#where-dcp-is-ahead)
-- [What DCP took from UCP and ACP](#what-dcp-took-from-ucp-and-acp)
-- [Where DCP is not ahead](#where-dcp-is-not-ahead)
-- [Reach every agent from one DCP store](#reach-every-agent-from-one-dcp-store)
-- [Measured](#measured)
-- [How DCP works](#how-dcp-works)
-- [Get started](#get-started)
-- [What is here](#what-is-here)
-- [Security and review](#security-and-review)
-- [How it was measured](#how-it-was-measured)
-- [The name](#the-name) · [Checks](#checks)
+[How it works](#how-it-works) · [What a store offers](#what-a-store-offers) · [Get started](#get-started) · [In this repository](#in-this-repository) · [What we took from UCP and ACP](#what-we-took-from-ucp-and-acp) · [Security details](#security-details) · [The name](#the-name)
 
-## Where DCP is ahead
+## How it works
 
-Each row from the protocols' own published specs (UCP 2026-08-25, ACP 2026-04-17, MCP 2026-07-28) or from a test in this repository; «measured» rows link to the test.
+Each side publishes one signed document with its keys and its endpoint. The first time they meet, each pins the other's key, the way SSH remembers a server. One round trip then opens a session and carries the first call with it. Everything after that is an ordinary MCP `tools/call`, sealed.
 
-| | DCP | [UCP](https://ucp.dev/latest/specification/overview/) | [ACP](https://github.com/agentic-commerce-protocol/agentic-commerce-protocol) | [MCP](https://modelcontextprotocol.io/specification/2026-07-28) |
-|---|---|---|---|---|
-| A day of a million store operations on a one-vCPU WooCommerce host ([measured](#lightness-on-a-cheap-woocommerce-host)) | **16.6 CPU hours, 40 thousand rows left** | 16.9 h, 80 thousand rows; signed: 17.2 h | not comparable: its catalog is a feed outside the protocol | 24.0 h: a session opened per conversation |
-| Sealed or signed requests one core answers, 100 in flight ([measured](#capacity-100-requests-at-once)) | **21,756 product reads a second**, every message sealed | 7,644 signed (31,035 with nothing signed) | n/a: no catalog in the protocol | 10,046 |
-| State a business keeps per agent | **none**: the session is a ticket the agent carries, reads are not remembered ([§4.8](spec/dcp-1.0.md), [§4.5](spec/dcp-1.0.md)) | none, and nothing sealed | none, and nothing sealed | a session per client, by default |
-| Post-quantum key exchange and signatures | **yes**: X25519 + ML-KEM-768, Ed25519 + ML-DSA-65 ([§4](spec/dcp-1.0.md)) | none named (ES256, ES384, EdDSA) | none named | none named |
-| Messages encrypted beyond TLS | **yes**: every message, AES-256-GCM ([§4.5](spec/dcp-1.0.md)) | no: optional request signatures | no: an optional request signature | no |
-| A middlebox that ends TLS ([measured](#what-a-middlebox-can-do)) | **can do 0 of 5 things** | 2 of 5 with signatures on, 4 without | 3 of 5 with its signature on, 4 without | 5 of 5 |
-| The store calls the agent | **yes**: the same sealed tool calls, both ways ([§3.1](spec/dcp-1.0.md)) | order webhooks | order webhooks | notifications inside an open session |
-| …when the agent has no public address | **yes**: `dcp/listen` ([§13.5](spec/dcp-1.0.md)) | no | no | while its session is open |
-| An impostor store with a valid certificate is caught | **yes**: the store's key is pinned ([§3](spec/dcp-1.0.md)) | no | no | no |
-| Forward secrecy of its own | **yes**: in the hello ([§13.1](spec/dcp-1.0.md)) | TLS's | TLS's | TLS's |
-| Signed proof of what was agreed | **yes**: a post-quantum receipt on every confirmed action ([§13.4](spec/dcp-1.0.md)) | a classical response signature, recommended on `complete_checkout` | no | no |
-| Several dependent calls in one round trip | **yes**: pipelines ([§13.3](spec/dcp-1.0.md)) | no | no | no (batching left in 2025-06-18) |
-| The buyer's money stays out of the agent's hands | **yes**: the buyer pays on the store's own page | no: payment handlers, AP2 | no: delegated payment | no protocol for it |
-| A retried write runs once | yes ([§13.2](spec/dcp-1.0.md)) | yes | yes | no |
-| Product search in the protocol | yes ([§9](spec/dcp-1.0.md)) | yes | no: a product feed | no |
-| A price the store promises before the yes | **yes**: a post-quantum signed quote, checked by the store with a MAC and nothing kept ([§9.3](spec/dcp-1.0.md)) | yes: an AP2 mandate (classical signatures) | no: totals in a session the store keeps | no |
-| The buyer limits what an agent may do, and cuts it off | **yes**: scopes in the signed identity, `signin.revoke` ([§9.4](spec/dcp-1.0.md)) | yes: OAuth scopes in identity linking | no | no |
-| A store never sends a step the agent cannot carry out | yes: interventions in both signed documents ([§3.4](spec/dcp-1.0.md)) | yes: capability intersection | yes: interventions | no |
-
-## What DCP took from UCP and ACP
-
-On 2026-12-12 we read both specifications in full (UCP at `6ebfda2`, ACP at `7fdd78d`) and brought into DCP what they do well, as additions to version 1 that break nothing ([§11.1](spec/dcp-1.0.md)). With credit where it came from:
-
-| From | What DCP has now |
-|---|---|
-| UCP's AP2 mandate | a **signed quote**: the store's exact lines, delivery, coupons, tax and total, signed with its key and honoured until it expires; an order on it is placed on those terms or refused (`totals_changed`), and a quote is used once ([§9.3](spec/dcp-1.0.md)) |
-| ACP and UCP checkout | **typed totals** (`total@1`), **delivery options**, **coupons** with a warning for each code that did not apply, **messages** with severity and disclosures that must be shown, order **status, fulfilments and adjustments**, **return policies** as data ([§9.3](spec/dcp-1.0.md)) |
-| ACP's catalog and UCP's | **batch reads** with `notFound` and **related products** (substitute, goes well with, similar) |
-| ACP's idempotency rules | written rules for a retried write: a required key on orders and addresses, a shared store for several instances, a replay marked, a running duplicate waits, a broken store fails closed ([§13.2](spec/dcp-1.0.md)) |
-| UCP's identity linking | **sign-in scopes** (read orders but not buy), **`signin.revoke`** to cut one agent off at one store, and a fresh sign-in for a step worth more (`maxAge`) ([§9.4](spec/dcp-1.0.md)) |
-| ACP's interventions and UCP's capability intersection | **interventions** in both signed documents, so a store never sends a step the agent cannot carry out, and **`continue`**, the store's own page, on every dead end ([§3.4](spec/dcp-1.0.md), [§6.1](spec/dcp-1.0.md)) |
-| UCP's versioning rules | what is additive and what is breaking, an **extension lifecycle**, and names owned by their authors ([§11.1](spec/dcp-1.0.md)) |
-| both | **JSON Schemas** for the shared types and a test that checks every JSON example of the spec ([`spec/schemas`](spec/schemas)); consent and write-only attribution; `SECURITY.md` |
-
-And where we went further than either: **random hourly ticket keys erased after 48 hours** (a key read later opens no recorded traffic, [§4.8](spec/dcp-1.0.md)), **strict JSON** refused at every entry (duplicate keys, inexact integers, lone surrogates; 330 ns with no allocation, [§4.6](spec/dcp-1.0.md)), **fetch safety** for every URL a party fetches ([§3.2](spec/dcp-1.0.md)), a **handshake limit** before any post-quantum work ([§4.9](spec/dcp-1.0.md)), and **key rotation** the old key vouches for ([§3.3](spec/dcp-1.0.md)). Together they cost DCP 1.4% of its reads a second on one core and 3.7% of its order-status calls (same box, same minute, [`bench/results/capacity-20261212-ab-best-of-all.md`](bench/results/capacity-20261212-ab-best-of-all.md)).
-
-What we did not take: payment by the agent (UCP's payment handlers, ACP's delegated payment) and state kept per agent; the buyer pays on the store's own page, and a store keeps nothing per agent.
-
-## Where DCP is not ahead
-
-- **Against plain JSON with nothing sealed.** With 100 requests in flight, UCP with no signatures answers 31,035 reads a second on one core and DCP 21,756: sealing every message costs about 14 µs a request. Against UCP signed, as it recommends, DCP answers 2.8 times as many.
-- **A confirmed order costs the host more.** The store signs a post-quantum receipt for every order the buyer said yes to: a checkout made ready to pay is 131.5 ms of the host's CPU, against 91 to 92 for ACP and MCP (UCP takes 145 over its two requests). At 2% of a day's work it is under 0.3 CPU hours in a million operations.
-- **The first contact** costs 22.0 kB against 2.8 to 5.0 kB, and 129 ms of the host against 107 for UCP: two post-quantum keys and a hybrid handshake, once per agent and store a day. The document's hourly refresh is a 304 of 737 bytes.
-- **CPU on a WordPress host is about a tie with plain UCP.** A day of a million operations is 16.6 CPU hours for DCP and 16.9 for UCP with nothing signed (plugin 3.10.0), inside the 3% by which runs vary; DCP is ahead of signed UCP and MCP, not clearly of UCP with nothing signed. Plain MCP keeps no rows at all, because it has neither replay protection nor idempotency.
-- **Adoption.** UCP and ACP have the large platforms behind them. DCP runs in production between one agent (Sefid) and its stores.
-- **Payment by the agent.** DCP has none, by design. A protocol that lets the agent pay can finish a purchase without the buyer opening a page.
-- **Outside review.** None yet; [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) says what a reviewer should check and what we tested ourselves.
-
-## Reach every agent from one DCP store
-
-The [bridge](bridge) is a DCP agent towards the store and a UCP, ACP and MCP server towards everyone else. A store that speaks DCP, in either profile (DCP's commerce profile or Sefid's store profile), answers all of these without a line of its own:
-
-| Agents that speak | Find it at (under the bridge's address for the store) | What they get |
-|---|---|---|
-| UCP over REST | `/.well-known/ucp`, then `/ucp/v1/…` | catalog search, lookup and product; checkout sessions |
-| UCP over MCP | `/ucp/mcp` | UCP's own tool names: `search_catalog`, `create_checkout`, … |
-| UCP over A2A | `/.well-known/agent-card.json`, then `/a2a` | `message/send` with structured actions; the checkout in a `DataPart` |
-| ACP | `/checkout_sessions` | checkout sessions, with ACP's bearer and `API-Version` |
-| plain MCP | `/mcp` | `search_products`, `get_product`, `create_checkout`, `update_checkout`, `get_checkout` |
-| every door at once | `/` | a list of all of the above |
-
-A checkout ends where every protocol has a word for it: `requires_escalation` with a `continue_url`. On that short page the buyer types the sign-in code the store itself sends, and goes to the store's own payment page. Through the bridge an agent gets its own protocol's protection, not DCP's (the bridge is the TLS end of that side); the road from the bridge to the store stays sealed.
-
-On a real store (Ketab-e Jam, 2026-12-11), every door passed: catalog, a checkout in one call, the buyer's page in Persian, cancel, no sign-in code sent and no order made ([`bridge/README.md`](bridge/README.md)).
-
-## Measured
-
-### Lightness on a cheap WooCommerce host
-
-DCP's aim is a protocol a small shop's host can carry at millions of requests a day, not speed. The test is what each request really costs such a host, and from that, a day of a million: a real WordPress 7.2 and WooCommerce 11.3.2 on PHP 8.5-FPM with **one vCPU and 512 MB**, MariaDB 11.8 on 256 MB, 200 products. DCP goes through the Sefid WooCommerce plugin (3.10.0: tickets with random hourly keys, reads unremembered, the best of UCP and ACP); UCP, ACP and MCP through small WordPress doors over the very same store functions, each at the best its spec allows. Each request's own CPU is read inside PHP, its bytes on the wire (HTTP headers included, no TLS: TLS costs every protocol the same). 200 runs per cell, 60 for a first contact; 0 failed. [How it was measured](#how-it-was-measured).
-
-**One request.** Each cell: the host's CPU · bytes both ways.
-
-| | DCP | UCP REST | UCP REST signed (RFC 9421) | ACP | ACP signed | MCP |
-|---|---|---|---|---|---|---|
-| First contact: the document, then one product | 129.1 ms · 22.0 kB | 106.7 ms · 2.8 kB | as UCP REST | n/a | n/a | 163.1 ms · 5.0 kB (3 requests) |
-| Hourly refresh of the document | 67.3 ms · 737 B (a 304) | 53.4 ms · 1.2 kB | as UCP REST | n/a | n/a | n/a |
-| Catalog search, 10 products | 60.1 ms · 8.1 kB | 61.3 ms · 8.5 kB | 60.7 ms · 8.8 kB | n/a (a feed) | n/a | 60.6 ms · 14.2 kB |
-| One product | 54.2 ms · 2.4 kB | 53.9 ms · 1.7 kB | 55.8 ms · 2.0 kB | n/a | n/a | 55.6 ms · 2.3 kB |
-| Order status | 57.0 ms · 2.6 kB | 57.5 ms · 1.1 kB | 60.5 ms · 1.3 kB | n/a | n/a | 58.0 ms · 2.1 kB |
-| A checkout ready to pay (2 lines, buyer, address) | 131.5 ms · 8.2 kB | 145.0 ms · 3.7 kB (2 requests) | 146.9 ms · 4.4 kB (2 requests) | 91.3 ms · 2.1 kB | 92.2 ms · 2.2 kB | 90.8 ms · 2.7 kB |
-
-About 52 ms of every request, whatever the protocol, is WordPress and WooCommerce starting. DCP's sealing, hybrid session and identity add nothing measurable to a read; its post-quantum receipt adds about 41 ms to a confirmed order.
-
-**A day.** The work is store operations by agents in the mix Sefid's agent really asked of a WooCommerce-sized shop over two days (48% catalog search, 12% one product, 38% order status, 2% a checkout); 100 agent identities a day, each opening one DCP session and refreshing the document hourly; 4 operations per conversation (a plain MCP client opens a session for each); the host sized for a peak hour 2.5 times the average, at 70% of its CPU.
-
-| A day of a million store operations | HTTP requests | CPU hours | Bandwidth | vCPUs at the peak hour | Rows kept at the day's end |
-|---|---|---|---|---|---|
-| DCP | 1.00 million | **16.6** | 5.3 GB | **2.5** | **40 thousand** |
-| UCP REST | 1.02 million | 16.9 | 4.8 GB | 2.6 | 80 thousand |
-| UCP REST signed | 1.02 million | 17.2 | 5.1 GB | 2.6 | 80 thousand |
-| MCP | 1.50 million | 24.0 | 8.6 GB | 3.6 | 0 |
-
-At ten million a day: DCP 24.7 vCPUs at the peak hour, UCP 25.1, UCP signed 25.6, MCP 35.8. One vCPU answers 405 thousand store operations a day with DCP, 398 thousand with UCP, 391 thousand with UCP signed, 280 thousand with MCP. ACP is left out of the day: its catalog is a product feed outside the protocol.
-
-**What made it light (2026-12-12, the same host and day).** The first run found DCP the heaviest but one. Six changes, in all three SDKs where they apply and in the plugin:
-
-| A day of a million | Plugin 3.7.0 | The key made only when signing, no text copy when sealed | 3.8.0: identity by reference, nonces in their own table | 3.9.0: tickets, reads unremembered, one row per keyed chain | 3.10.0: the best of UCP and ACP (decision 0256) |
-|---|---|---|---|---|---|
-| CPU hours | 21.0 | 17.7 | 16.2 | 16.4 | **16.6** |
-| Bandwidth | 10.0 GB | 6.6 GB | 4.8 GB | 5.2 GB | **5.3 GB** |
-| Rows left at the day's end | 2.16 million | 2.16 million | 179 thousand | 40 thousand | **40 thousand** |
-| Catalog search | 71.8 ms · 14.3 kB | 58.4 ms · 7.7 kB | 59.1 ms · 7.7 kB | 59.2 ms · 8.0 kB | 60.1 ms · 8.1 kB |
-
-1. **The post-quantum signing key** (ML-DSA-65) was made from its seed on every request, about 10 ms of pure PHP on that vCPU; now only when something is signed.
-2. **A sealed answer carried its data twice,** as JSON text for plain MCP clients and as structure; only a DCP client reads a sealed answer, so the text copy is gone ([§6.1](spec/dcp-1.0.md)).
-3. **The buyer's signed identity was verified on every call** by the PHP SDK; now once, then by reference ([§4.7.1](spec/dcp-1.0.md)), as the Go SDK already did.
-4. **Each sealed message's nonce was two rows in WordPress's options table,** kept until WordPress's daily clean-up: two million rows a day at a million requests, on the table every page reads. Now one 20-byte row in its own table, swept after its 11-minute window, and only for writes ([§4.5](spec/dcp-1.0.md)).
-5. **The session and the identity were rows too;** now the agent carries the session as a sealed ticket and the identity as a sealed reference ([§4.8](spec/dcp-1.0.md)): no session or identity rows at all.
-6. **A keyed checkout of four steps kept four answers;** now one, written after each step, so a chain cut halfway and sent again still runs nothing twice. (The first count here missed these rows and said 59 thousand for 3.8.0; it was 179 thousand.)
-
-The four runs: [`bench/results/light-20261212-0716-plugin-3.7.0.md`](bench/results/light-20261212-0716-plugin-3.7.0.md), [`…-0723-lazy-key-no-text-copy.md`](bench/results/light-20261212-0723-lazy-key-no-text-copy.md), [`…-0734-plugin-3.8.0.md`](bench/results/light-20261212-0734-plugin-3.8.0.md), [`…-0930-plugin-3.9.0.md`](bench/results/light-20261212-0930-plugin-3.9.0.md), [`…-1243-plugin-3.10.0-final.md`](bench/results/light-20261212-1243-plugin-3.10.0-final.md), each beside its raw numbers. The UCP and MCP doors did not change between the 3.9.0 and 3.10.0 runs; their 2 to 3% rise is the box itself, so 3.10.0 costs DCP about nothing on a WordPress host. Runs of the same plugin vary by about 3% in CPU.
-
-### Capacity: 100 requests at once
-
-What one core of a store answers when an agent keeps 100 requests in flight. Each protocol's store from [`bench/`](bench) runs alone in its own process over TLS 1.3, pinned to one core (`taskset`, `GOMAXPROCS=1`); the load comes from another process on two other cores: 100 workers released together behind one barrier, each sending its next request the moment its last one is answered, 10 s measured after 2 s of warm-up. Each cell: requests a second · p50 / p99 · the store's own CPU per request; 0 errors in every cell. The «wave» is 100 requests released at the same instant until the last answers (median of 20) in [the raw report](bench/results/capacity-20261212-0907.md).
-
-| One core | Product lookup | Order status (signed-in) | Create checkout (2 lines) | Memory at the end | Nonces remembered |
-|---|---|---|---|---|---|
-| **DCP, tickets** | **21,756/s** · 3.95 / 15.13 ms · 44 µs | **17,436/s** · 4.94 / 19.43 ms · 56 µs | **16,920/s** · 4.62 / 21.08 ms · 56 µs | 104 MB | 201,486 (writes only) |
-| DCP, session kept, every nonce remembered | 22,591/s · 3.39 / 16.33 ms · 41 µs | 17,786/s · 4.08 / 20.11 ms · 52 µs | 16,852/s · 4.40 / 20.08 ms · 55 µs | 220 MB | 686,642 |
-| UCP REST | 31,035/s · 2.38 / 13.71 ms · 30 µs | 31,407/s · 2.28 / 14.74 ms · 29 µs | 18,176/s · 3.68 / 24.92 ms · 51 µs | 1,150 MB | 0 |
-| UCP REST signed (RFC 9421) | 7,644/s · 12.95 / 26.98 ms · 131 µs | 7,851/s · 12.67 / 26.36 ms · 127 µs | 6,569/s · 15.04 / 33.58 ms · 152 µs | 342 MB | 0 |
-| ACP | n/a | n/a | 18,436/s · 4.08 / 23.68 ms · 52 µs | 714 MB | 0 |
-| MCP (official Go SDK) | 10,046/s · 9.49 / 21.45 ms · 99 µs | 7,867/s · 12.31 / 25.82 ms · 127 µs | 5,791/s · 16.08 / 43.85 ms · 173 µs | 92 MB | 0 |
-
-- **Tickets cost nothing and remove the shared store.** DCP with tickets answers as many requests as DCP keeping its sessions in this one process's memory, the best case for a kept session (21,756 against 22,591 reads, 16,920 against 16,852 writes), with half the memory and a third of the nonces; and unlike it, four instances behind a round-robin balancer with nothing shared answer every request of one agent (`TestTicketsFourInstancesNoSharedState`). A kept session on many servers needs a shared store and a network round trip per request; opening a ticket is about a microsecond, and an instance keeps the last 8,192 it opened ready.
-- **On four cores** (the load still from two, which also seal DCP's requests and become the limit): DCP 30,049 reads a second, UCP 35,623, UCP signed 15,914, MCP 14,690.
-- **At a million sites.** At 44 µs of protocol work a sealed read, a million sites with five million requests a day each (58 million a second on average) spend about 2,550 cores on DCP in all, against about 5,700 for MCP and 7,600 for signed UCP; each site's own work comes on top, as the WooCommerce test above shows.
-- The UCP and ACP stores here keep every request's idempotent answer in memory (their specs' rule), hence their memory; MCP's SDK keeps its sessions.
-
-### What a middlebox can do
-
-A server between the agent and the store that ends TLS: a CDN the store uses, a company proxy, a hacked load balancer, anything holding a certificate the agent trusts. Four questions were asked of each protocol by real calls ([`bench/caps.go`](bench/caps.go), `./dcp-bench caps`); the same answers on macOS and Linux.
-
-| | Reads the buyer's email and address | Changes the order (2 → 9) and the store accepts | Sends a captured «create checkout» again | The same, with a new Idempotency-Key | Sends the agent to another store unnoticed |
-|---|---|---|---|---|---|
-| UCP REST | **yes**: both in plain text | **yes**: the store made 9 | no: the same answer again (Idempotency-Key, HTTP 201) | **yes**: a second checkout (HTTP 201) | **yes**: it answered as the store |
-| UCP REST signed (RFC 9421) | **yes**: both in plain text | no: refused (POST https://127.0.0.1:18542/ucp/v1/checkout-sessions: 400 {"code":"digest_misma…) | no: the same answer again (Idempotency-Key, HTTP 201) | no: refused (HTTP 401) | **yes**: it answered as the store |
-| ACP | **yes**: both in plain text | **yes**: the store made 9 | no: the same answer again (Idempotency-Key, HTTP 201) | **yes**: a second checkout (HTTP 201) | **yes**: it answered as the store |
-| ACP signed (its RECOMMENDED Signature and Timestamp) | **yes**: both in plain text | no: refused (POST https://127.0.0.1:18550/checkout_sessions: 401 {"code":"signature_invalid",…) | no: the same answer again (Idempotency-Key, HTTP 201) | **yes**: a second checkout (HTTP 201) | **yes**: it answered as the store |
-| MCP (official Go SDK) | **yes**: both in plain text | **yes**: the store made 9 | **yes**: a second checkout (HTTP 200) | **yes**: a second checkout (HTTP 200) | **yes**: it answered as the store |
-| DCP | no: sealed | no: refused (open action: -32012 hello refused) | no: refused, «message refused» (HTTP 200) | no: refused, «message refused» (HTTP 200) | no: open action: the business's key changed; confirm it in the panel |
-
-- **Each protocol at the best its spec names.** UCP with and without its RFC 9421 signatures; ACP with and without its RECOMMENDED `Signature` and `Timestamp` (the algorithm is «out-of-band»; the bench takes HMAC-SHA256 over the timestamp and the canonical body, the strongest reading); MCP as its spec has it, with no idempotency. DCP's tampering is one flipped bit of its sealed body.
-- **With an honest TLS path, all of them are safe from all four.** The table is about the case where TLS ends somewhere the agent does not control.
-- **DCP's key pin is trust on first use:** a middlebox already there at the very first contact is pinned instead of the store. After that, a key change is taken only when signed by the pinned key or confirmed by the owner ([§3](spec/dcp-1.0.md)).
-- **Not tested:** UCP's RECOMMENDED response signature on `complete_checkout`; its keys come from a profile fetched over the same path, so without a pin of its own it would not change the last column.
-
-## How DCP works
-
-Most agent protocols are one-way: the AI asks and the business answers. Commerce is a conversation.
-
-```
-        the assistant (agent)                         the store (business)
-   ┌──────────────────────────┐   tools/call    ┌──────────────────────────┐
-   │ one signed document      │ ──────────────▶ │ one signed document      │
-   │ keys + endpoint          │  products.search│ keys + endpoint          │
-   │                          │  cart.add       │                          │
-   │                          │  checkout.start │                          │
-   │                          │ ◀────────────── │                          │
-   │                          │   tools/call    │                          │
-   │                          │  payment.result │                          │
-   │                          │  orders.update  │                          │
-   └──────────────────────────┘                 └──────────────────────────┘
-        each side pins the other's key once; each direction has its own sealed session
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent (the assistant)
+    participant S as Store
+    A->>S: GET /.well-known/open-action.json
+    S-->>A: signed document: keys, endpoint, tools
+    Note over A: pins the store's key
+    A->>S: dcp/hello + the first call, sealed
+    S-->>A: answer + session ticket
+    A->>S: products.search · cart.add · checkout.quote (sealed)
+    S-->>A: results · a signed quote
+    A->>S: checkout.start with the quote (idempotency key)
+    S-->>A: the order + a signed receipt
+    Note over S,A: days later
+    S->>A: orders.update · payment.result (sealed, the other way)
 ```
 
-Eight questions a careful reader asks of a store protocol, and DCP's answer to each ([§13](spec/dcp-1.0.md), [§9](spec/dcp-1.0.md)):
+A few questions people ask about any store protocol, and how DCP answers them:
 
-| The question | DCP's answer |
+| Question | DCP's answer |
 |---|---|
-| How many round trips until the first useful answer? | One: the first call rides inside the handshake (`dcp/hello`). |
-| If the store's key leaks next year, can this year's traffic be read? | No: the store adds an ephemeral share, and both halves are hybrid post-quantum. |
-| A checkout timed out and the agent retried. How many orders? | One: an idempotency key. |
-| A purchase is several calls. Why several round trips? | It is not: a pipeline, where a later step reads an earlier one. |
-| The agent and the store disagree about the order. Whose log is right? | Neither is needed: the store signed a receipt. |
-| The agent is an app on a phone, with no public address. Can the store reach it? | Yes: it listens down its own session (`dcp/listen`). |
-| The price changed between «here is your total» and «yes». What is charged? | The store's signed quote, or nothing: it is placed on the quote's terms or refused with `totals_changed`, and used once. |
-| The buyer wants the agent to read orders but never buy. Can the store hold it to that? | Yes: the scope travels in the buyer's signed identity, and `signin.revoke` cuts one agent off at one store. |
+| How many round trips until the first useful answer? | One. The first call rides inside the handshake (`dcp/hello`). |
+| If the store's key leaks next year, can this year's traffic be read? | No. The store adds a fresh key share to every handshake, and both halves are hybrid. |
+| A checkout timed out and the agent tried again. How many orders? | One. Orders only run with an idempotency key. |
+| Buying is several calls. Why several round trips? | It isn't. A pipeline runs them in order, and a later step can read an earlier one's result. |
+| The price changed between «here is your total» and «yes». What is charged? | The store's signed quote, or nothing. The order is placed on those terms or refused with `totals_changed`. |
+| You want an agent to read your orders but never buy. Can the store hold it to that? | Yes. The scope travels in your signed identity, and `signin.revoke` cuts one agent off at one store. |
+| The agent and the store remember the order differently. Whose log is right? | Neither is needed. The store signed a receipt. |
+| The agent is an app on a phone, with no public address. Can the store reach it? | Yes. It listens down its own session (`dcp/listen`). |
+
+## What a store offers
+
+The commerce profile ([§9](spec/dcp-1.0.md)) is a set of tools any store can serve. Each tool says in its metadata whether it is public, needs a signed-in person, needs the person's yes, or needs an idempotency key, so an agent never has to guess.
+
+| | Tools |
+|---|---|
+| **Catalog** | `products.search` · `products.get` (one, or up to 20 at once) · `products.related` (a substitute for something out of stock, things that go with it, similar) |
+| **Cart** | `cart.get` · `cart.add` · `cart.remove` · `cart.clear` · `cart.merge` · `cart.coupons` |
+| **Addresses** | `addresses.form` (the store's own countries and regions, as lists) · `addresses.list` · `addresses.add` |
+| **Checkout** | `delivery.options` · `checkout.quote` (signed terms) · `checkout.start` (the order, and a link to the store's payment page) |
+| **Orders** | `orders.list` · `orders.get`, with typed totals, parcels, refunds and the order's own page |
+| **The person** | `signin.start` · `signin.verify` (the store's own sign-in code) · `signin.revoke` |
+| **And back** | the store calls the agent with `orders.update`, `payment.result` and notices |
+
+Money is always an integer in the currency's smallest unit. Totals come as typed lines (`subtotal`, `discount`, `delivery`, `tax`, `fee`, `total`), and the agent shows the store's numbers instead of doing its own sums.
 
 ## Get started
 
-**Look at a store from a terminal.**
+**Look at any DCP store from a terminal.** It checks the signed document, shows the keys and what the store speaks, and lists its public tools with their rules.
 
 ```bash
 cd go && go run ./cmd/dcp inspect https://your-store.example
 ```
 
-It verifies the store's signed document, shows its keys and what it speaks, lists its public tools with their rules, and times each step. `dcp call <url> <tool> '<json>'` calls one public tool.
+`dcp call <url> <tool> '<json>'` calls one public tool.
 
-**Run a store.** Pick the SDK of your stack; each has a store (`Server`), an agent (`Client`) and the conformance tests:
+**Build a store or an agent.** Each SDK has a store (`Server`), an agent (`Client`) and the conformance tests:
 
-| Stack | Where | Speaks |
+| Stack | Where | What it speaks |
 |---|---|---|
-| Go | [`go/`](go), standard library only | all of DCP |
-| TypeScript (Bun or Node) | [`ts/`](ts), `@noble/*` | all of DCP |
-| PHP 7.4+ (hybrid on 8.1+ with `paragonie/pqcrypto_compat`) | [`php/`](php); it runs WordPress and WooCommerce stores | all of DCP except `dcp/listen` (a PHP request cannot be held open), said in its capabilities |
+| Go | [`go/`](go), standard library only | everything |
+| TypeScript (Bun or Node) | [`ts/`](ts), `@noble/*` | everything |
+| PHP 7.4+, hybrid keys on 8.1+ | [`php/`](php) | everything but `dcp/listen` (a PHP request can't be held open), and it says so in its capabilities |
 
-**Answer every other protocol too:** put the [bridge](bridge) in front of the store.
+**On WordPress and WooCommerce,** install [Sefid WP Kit](https://github.com/sefiddev/sefid-wp-kit). Your shop gets its signed document and all the tools above, from WooCommerce's own data, with no code of yours.
 
-## What is here
+**Answer the other protocols too.** Put the [bridge](bridge) in front of a DCP store and it also answers:
+
+| Agents that speak | Where (under the bridge's address for the store) | What they get |
+|---|---|---|
+| UCP over REST | `/.well-known/ucp`, then `/ucp/v1/…` | catalog search, lookup and product; checkout sessions |
+| UCP over MCP | `/ucp/mcp` | UCP's own tools: `search_catalog`, `create_checkout`, … |
+| UCP over A2A | `/.well-known/agent-card.json`, then `/a2a` | `message/send` with structured actions |
+| ACP | `/checkout_sessions` | checkout sessions, with ACP's bearer and `API-Version` |
+| plain MCP | `/mcp` | `search_products`, `get_product`, `create_checkout`, … |
+
+A checkout through the bridge ends where every protocol has a word for it, `requires_escalation` with a `continue_url`: a short page where the buyer types the store's own sign-in code and goes on to the store's payment page. Through the bridge an agent gets its own protocol's protection, not DCP's; the road from the bridge to the store stays sealed.
+
+## In this repository
 
 | | |
 |---|---|
-| [`spec/dcp-1.0.md`](spec/dcp-1.0.md) | the specification, version 1.0 |
+| [`spec/dcp-1.0.md`](spec/dcp-1.0.md) | the specification |
 | [`spec/schemas/`](spec/schemas) | JSON Schemas for the shared types, with examples that must pass and examples that must fail |
-| [`go/`](go) | Go SDK: `oacrypto` (keys, the handshakes, sealing, canonical JSON) and `oa` (discovery, the envelope, the change feed, notices, server and client, pipelines, receipts, listen); `cmd/dcp`, the terminal tool |
-| [`ts/`](ts), [`php/`](php) | TypeScript and PHP SDKs |
-| [`conformance/`](conformance) | vectors made by the Go SDK and passed by the other two; a TypeScript store and a PHP store driven by the Go client on the wire |
+| [`go/`](go) | `oacrypto` (keys, handshakes, sealing, canonical JSON) and `oa` (documents, server and client, pipelines, receipts, listen); `cmd/dcp`, the terminal tool |
+| [`ts/`](ts) · [`php/`](php) | the TypeScript and PHP SDKs |
+| [`conformance/`](conformance) | vectors made by the Go SDK, and a TypeScript and a PHP store the Go client drives on the wire |
 | [`bridge/`](bridge) | the bridge to UCP (REST, MCP, A2A), ACP and plain MCP |
-| [`bench/`](bench) | the lightness test on a real WooCommerce host (`light/`), the middlebox tests, the servers they use and the raw results |
-| [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | the package for an outside review |
-| [`SECURITY.md`](SECURITY.md) | how to report a vulnerability privately |
+| [`bench/`](bench) | the proxy-in-the-middle tests, a real WooCommerce test host, and their raw results |
+| [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) · [`SECURITY.md`](SECURITY.md) | the package for an outside review · how to report a vulnerability |
 
-A store's discovery document carries an ETag in all three SDKs: an agent that has it gets a 304.
+## What we took from UCP and ACP
 
-## Security and review
+<details>
+<summary>On 2026-12-12 we read both specs end to end and brought in what they do well. Credit where it's due.</summary>
 
-DCP has had no outside cryptographic review. [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) lists what a reviewer should check (the hello's KEMTLS-style authentication, the hybrid combiner, the downgrade guard, canonical JSON across three SDKs), the questions we cannot answer alone, and what we tested: the hello and the base session against changed, stale, downgraded and foreign messages; 1.9 million fuzzed requests at a store's endpoint; the middlebox tests above. Until a reviewer signs off, every security claim here is «by our own tests».
+<br>
 
-## How it was measured
+| From | What DCP has now |
+|---|---|
+| UCP's AP2 mandate | a **signed quote**: the exact lines, delivery, coupons, tax and total, honoured until it expires and used once ([§9.3](spec/dcp-1.0.md)) |
+| ACP and UCP checkout | **typed totals**, **delivery options**, **coupons** with a warning for each code that didn't apply, **messages** with a severity, disclosures that must be shown, order **status, parcels and refunds**, **return policies** as data |
+| ACP's and UCP's catalog | **batch reads** with `notFound`, and **related products** |
+| ACP's idempotency rules | a required key on orders and addresses, a store shared by every instance, a replay marked as one, a running duplicate that waits, a broken store that fails closed ([§13.2](spec/dcp-1.0.md)) |
+| UCP's identity linking | **scopes**, **`signin.revoke`** and a fresh sign-in for a step worth more (`maxAge`) ([§9.4](spec/dcp-1.0.md)) |
+| ACP's interventions, UCP's capability intersection | **interventions** in both signed documents, so a store never asks for a step the agent can't do, and a **`continue`** page on every dead end ([§3.4](spec/dcp-1.0.md), [§6.1](spec/dcp-1.0.md)) |
+| UCP's versioning rules | what counts as additive and what as breaking, an **extension lifecycle**, and names owned by their authors ([§11.1](spec/dcp-1.0.md)) |
+| both | **JSON Schemas** and a test over every JSON example in the spec; consent and write-only attribution |
 
-**Lightness** ([`bench/light.go`](bench/light.go), [`bench/light/`](bench/light))
+On security we went past both: ticket keys that are random every hour and erased after two days, strict JSON at every entry, rules for fetching someone else's URL, a handshake limit before any post-quantum work, and key rotation the old key vouches for. All of it is below.
 
-- **The host:** [`bench/light/setup.sh`](bench/light/setup.sh) builds it on any Linux box with Docker: WordPress (latest) and WooCommerce (latest stable) on PHP-FPM limited to one vCPU and 512 MB, MariaDB on 256 MB, nginx in front, opcache on, 200 products and one customer with a saved address.
-- **The doors:** DCP is the Sefid WooCommerce plugin's own endpoint, sessions and all. UCP REST (with and without RFC 9421 ES256 signatures verified by the store), ACP (bearer, `API-Version`, `Idempotency-Key`; signed: HMAC over the timestamp and the canonical body, its strongest reading) and plain MCP (stateless JSON-RPC) are [`bench/light/dcp-light-doors.php`](bench/light/dcp-light-doors.php), a must-use plugin over the very same store functions; each returns its protocol's own shapes built from the same rows, keeps what its spec says to keep (idempotent answers), and does the same store work for a checkout (the cart emptied, two lines, the order from the saved address).
-- **The cost of a request** is read inside PHP by [`bench/light/light-prepend.php`](bench/light/light-prepend.php) (PHP's `auto_prepend_file`): `getrusage` at the start and at shutdown, so a long-lived PHP-FPM worker's earlier requests are not counted; also peak memory and database queries. Bytes are counted on the driver's TCP connection, both ways.
-- **The driver,** `dcp-bench light`, runs every request type 200 times (first contacts 60, each a new agent) after 20 warm-up requests, one after another, on the same box; the DCP client is this repository's Go SDK.
-- **The day** is built from the medians by `lightReport` ([`bench/light_model.go`](bench/light_model.go)); its assumptions are written above the table and in the code. `dcp-bench light-report <raw.json>` makes the report again from a run's raw file.
-- **What it does not show:** a host with a page cache or a persistent object cache in front of WordPress changes every column alike; the UCP, ACP and MCP doors are ours, written from their specs, not Google's, Shopify's, OpenAI's or Stripe's code; one machine (the EU test box, 6 cores, the PHP container held to one).
-- **Speed is not compared any more** (2026-12-12): a post-quantum protocol is not meant to be faster, and DCP's aim is lightness. The speed runs of 2026-12-10 and 2026-12-11 stay in [`bench/results/`](bench/results); the first had given ACP and plain MCP two requests where their specs allow one, and this page then said «93 ms against 162 ms for UCP, ACP and MCP», which was wrong for ACP and MCP.
+We left out payment by the agent (UCP's payment handlers, ACP's delegated payment) and state kept per agent.
 
-**Capacity** ([`bench/capacity.go`](bench/capacity.go), `taskset -c 4,5 ./dcp-bench capacity -dir out -conc 100 -secs 10 -cores "0;0-3"`): each store started alone by `dcp-bench serve-one`, pinned with `taskset` and `GOMAXPROCS`; its own CPU read with `getrusage` inside it before and after each cell; «DCP, session kept» is the same store with an agent that does not ask for a ticket and `GuardReads` on (every nonce remembered, the rule before 2026-12-12). One machine (the EU test box, 6 cores, Linux), shared with other work at low load.
+</details>
 
-**The middlebox** ([`bench/caps.go`](bench/caps.go), `./dcp-bench caps`): the servers of [`bench/srv_ucp.go`](bench/srv_ucp.go), [`bench/srv_acp.go`](bench/srv_acp.go), [`bench/srv_mcp.go`](bench/srv_mcp.go) (the official Go SDK 1.9.1) and [`bench/srv_dcp.go`](bench/srv_dcp.go), each at the best its spec allows, over TLS 1.3 with a server that ends TLS between the agent and the store; the same answers on macOS and Linux.
+## Security details
 
-## The name
+This part is for people who check protocols for a living. It says what DCP does, exactly, so you can verify it against the spec and the code, and where we are not sure.
 
-The protocol was published as «Open Action» on 2026-12-08 and became DCP two days later. Its first identifiers (`io.github.sefiddev/open-action`, `/.well-known/open-action.json`, the `oa/…` methods) stay exactly as they were: that string is also the domain-separation context of every signature and of the base handshake, so renaming it would have broken every key already deployed. What DCP added is named `dcp/…`. A store built on the draft works with every DCP agent, unchanged. This repository was `sefiddev/open-action-protocol`; GitHub forwards the old address.
+> [!IMPORTANT]
+> DCP has had **no outside cryptographic review**. Every security claim here is «by our own tests», never «proven». [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) lists what a reviewer should look at and the questions we can't answer alone. Please report anything you find privately: [`SECURITY.md`](SECURITY.md).
 
-## Checks
+### Threat model
+
+**Protected against:** anyone between the agent and the store, including a proxy, CDN or load balancer that ends TLS with a certificate the agent trusts (reading, changing, replaying, redirecting); traffic recorded today and decrypted later with a quantum computer; a downgrade to classical keys; a leaked store key opening past sessions; a retried write running twice; a model that was talked into acting beyond what the person allowed.
+
+**Not protected against:** a compromised store or agent server (it holds the keys); a proxy already in place at the very first contact (trust on first use pins it instead of the store); the person's own device; traffic analysis such as sizes and timing.
+
+### Cryptography
+
+| Use | Hybrid (preferred) | Classic (only if one side has no hybrid key) |
+|---|---|---|
+| Identity signatures | Ed25519 **and** ML-DSA-65 (FIPS 204); both must verify | Ed25519 (RFC 8032) |
+| Key agreement | X25519 **and** ML-KEM-768 (FIPS 203), secrets concatenated | X25519 (RFC 7748) |
+| Key derivation | HKDF-SHA-384 (RFC 5869) | same |
+| Message protection | AES-256-GCM, a key per direction, a random 96-bit nonce per message | same |
+| Hash | SHA-384 | same |
+
+If ML-KEM or ML-DSA ever falls, the classical half still holds; if a quantum computer breaks the classical half, the post-quantum half still holds. Go uses only its standard library. TypeScript uses `@noble/*`. PHP uses sodium plus `paragonie/pqcrypto_compat` for the post-quantum half.
+
+### Signatures
+
+```text
+sig     = "oa1."  base64url(ed25519_sig) "." base64url(mldsa65_sig)      hybrid
+sig     = "oa1c." base64url(ed25519_sig)                                 classic
+message = "io.github.sefiddev/open-action\n" purpose "\n" payload
+```
+
+The purpose separates every use of a key: `discovery`, `session`, `hello`, `identity`, `notice`, `receipt`, `quote`, `rotation`. The ML-DSA context string is `io.github.sefiddev/open-action`. Payloads are canonical JSON ([below](#canonical-and-strict-json)).
+
+### Opening a session
+
+**`dcp/hello`** ([§13.1](spec/dcp-1.0.md)) is one request. The agent signs it; the store proves itself by key confirmation from its published session key, KEMTLS-style, with no signature of its own in the hello:
+
+```text
+secret0 = X25519(e, S_x) ‖ ML-KEM.Decaps(S, ct)          S: the store's published session key
+prk0    = HKDF-Extract(salt = nonce, secret0)
+th0     = SHA-384(canonical signed hello)
+k_early = HKDF-Expand(prk0, "dcp1 early" ‖ th0)          one sealed request rides in the hello
+
+secret1 = X25519(f, e_x) ‖ ML-KEM.Decaps(ek, ct2)        f, ek: fresh for this hello
+prk1    = HKDF-Extract(salt = prk0, secret1)
+th1     = SHA-384(th0 ‖ canonical {x25519, mlkem, expires} of the answer)
+sid, k_a→b, k_b→a, confirm = HKDF-Expand(prk1, "dcp1 sid" | "dcp1 a->b" | "dcp1 b->a" | "dcp1 confirm" ‖ th1)
+```
+
+The agent checks `confirm` in constant time before using the session. Every key after the first flight needs `secret1`, whose private halves are gone once the hello is answered, so a later leak of the store's session key opens no past session. The first flight has no forward secrecy, so it may only carry a `read` call or a call with an idempotency key, and a store refuses a hello whose `(agent, nonce)` it has seen within twice the clock window.
+
+**The base handshake** (`oa/session.open`, [§4.3](spec/dcp-1.0.md)) is the older, three-request form: `ikm = x25519 ‖ mlkem`, `prk = HKDF-Extract(nonce, ikm)`, the keys and `sid` expanded with `"oa1 a->b"`, `"oa1 b->a"`, `"oa1 sid"` over `SHA-384(canonical request)`, and the store signs `sid ‖ transcript`. It has no forward secrecy of its own, which is why the hello exists. Sessions live at most 24 hours.
+
+### Sealed messages
+
+```text
+OA-Session: <sid>    OA-Nonce: <12 random bytes>    OA-Time: <unix seconds>
+Content-Type: application/oa-sealed
+body = AES-256-GCM(k_direction, nonce, the JSON-RPC message, aad = "oa1" ‖ sid ‖ time ‖ method ‖ path)
+```
+
+A time more than 300 seconds off is refused. A message that changes anything is accepted once per `(sid, nonce)` within 600 seconds. A message that only reads may be answered without remembering its nonce: a replay changes nothing and its answer is sealed to a key only the agent holds (the rule TLS 1.3 gives early data, RFC 8446 §8 and RFC 8470). A tool with any effect must not be marked `read`.
+
+### Session tickets
+
+A store can keep nothing per agent ([§4.8](spec/dcp-1.0.md)). It seals the session (id, both keys, agent, expiry) into a ticket the agent sends back with every request:
+
+```text
+OA-Ticket: t2.<hour>.<base64url(nonce ‖ ciphertext ‖ tag)>       AES-256-GCM, aad = "dcp1 t2\n<hour>"
+```
+
+The ticket key is a random 256-bit key per hour, shared by the store's instances as one small record an hour, and **erased after 48 hours**. It is never derived from a long-lived secret, so once an hour's key is gone nothing the store still holds opens that hour's tickets. Tickets are accepted up to 25 hours old. One that doesn't open gets `-32011` and the agent shakes hands again. The person's verified identity can come back the same way, sealed and bound to the agent (`r2.<hour>.…`).
+
+### Downgrade, pinning and rotation
+
+- A classic session is allowed only if one side's signed document says `"pq": "none"` or lists no hybrid key. Documents are signed, so nobody can strip a hybrid key on the way. `"pq": "required"` refuses every classic session.
+- Each side pins the other's first signing key on first contact. A changed key is taken only when the pinned key vouches for it: the new document carries `rotation`, the old key's signature (purpose `rotation`) over `{from, fromAlg, to, toAlg, issued}`, for at least 7 days ([§3.3](spec/dcp-1.0.md)). Otherwise the owner confirms the new key by hand.
+
+### The person
+
+When an agent acts for a signed-in person, it adds identity claims (`sub` or a verified phone or email, `aud` = the store's host, `iat`, `exp` at most 300 seconds later, optional `scope`), signed by the agent with purpose `identity` ([§4.7](spec/dcp-1.0.md), [§9.4](spec/dcp-1.0.md)). After the first call the store gives back a reference, so the 4.4 kB signature travels once. A tool's `scope` meta is enforced against the claims before the tool runs, and `signin.revoke` makes every identity that agent issued for that person before that moment stop counting. [§14](spec/dcp-1.0.md) requires an agent to keep one-time codes, tickets and identities in its own code, out of any model's context.
+
+### Canonical and strict JSON
+
+Signatures are over RFC 8785 (JCS) canonical JSON. Before anything is canonicalised or acted on, input that two parsers could read differently is refused with `-32700` ([§4.6](spec/dcp-1.0.md)): a key twice in one object (also when one copy is escaped), an integer whose double doesn't print back as the same digits (`9007199254740993`), an unpaired surrogate escape, bytes that aren't UTF-8. The check is one pass over the bytes; in Go it allocates nothing. The cases live in [`conformance/json-vectors.json`](conformance/json-vectors.json) and all three SDKs run them.
+
+### Quotes and receipts
+
+- **Quote** ([§9.3](spec/dcp-1.0.md)): the store signs the terms (purpose `quote`, over the canonical JSON without `sig`), valid at most 30 minutes, and adds `mac = "<hour>." base64url(HMAC-SHA256(HKDF(hour ticket key, info "dcp1 quote"), canonical quote without mac and sig))`, so it can check its own quote later in about a microsecond and keep nothing. The agent verifies the signature against the pinned key and sends the whole quote back with the person's yes.
+- **Receipt** ([§13.4](spec/dcp-1.0.md)): when a tool marked `confirm: yes` is done, the store signs (purpose `receipt`) the canonical JSON of the agent, its own host, the tool, the arguments as sent, the result and the time.
+
+### Strangers, floods and fetched URLs
+
+- A handshake costs a post-quantum check and a decapsulation, so the store checks size, key id, clock and the agent's name first, and limits handshakes per agent and in total per minute (60 and 600 in the SDKs, 30 and 120 in the WordPress plugin), counted before any cryptography; past it, `-32017` with `retryAfter` ([§4.9](spec/dcp-1.0.md)).
+- Every URL a party fetches because another party named it is `https` only, never follows a redirect, refuses special-use addresses (RFC 6890, cloud metadata included) on the resolved address, has timeouts, and reads at most 256 KiB ([§3.2](spec/dcp-1.0.md)).
+
+### What a proxy in the middle can do
+
+A server that ends TLS between the agent and the store: a CDN, a company proxy, a hacked load balancer. Each protocol at the best its spec names, tried with real calls ([`bench/caps.go`](bench/caps.go), `./dcp-bench caps`), with the same results on macOS and Linux:
+
+| | Read the buyer's email and address | Change the order (2 → 9) | Replay «create checkout» | Replay it with a new idempotency key | Pose as the store |
+|---|:---:|:---:|:---:|:---:|:---:|
+| UCP REST | ⚠️ yes | ⚠️ yes | blocked | ⚠️ yes | ⚠️ yes |
+| UCP REST, signed (RFC 9421) | ⚠️ yes | blocked | blocked | blocked | ⚠️ yes |
+| ACP | ⚠️ yes | ⚠️ yes | blocked | ⚠️ yes | ⚠️ yes |
+| ACP, signed | ⚠️ yes | blocked | blocked | ⚠️ yes | ⚠️ yes |
+| MCP (official Go SDK) | ⚠️ yes | ⚠️ yes | ⚠️ yes | ⚠️ yes | ⚠️ yes |
+| **DCP** | **blocked** | **blocked** | **blocked** | **blocked** | **blocked** |
+
+With an honest TLS path all of them are safe from all five; the table is about the case where TLS ends somewhere the agent doesn't control. DCP's tampering test is one flipped bit of the sealed body. Not tested: UCP's recommended response signature on `complete_checkout`, whose keys come from a profile fetched over the same path.
+
+### What we tested
+
+| What | Where | Result |
+|---|---|---|
+| Hello, session, sealing, pinning, rotation, identity, scopes, quotes, receipts, idempotency | `go test -race ./...` | pass |
+| A changed hello, another agent's key, a stale hello, a downgrade, an answer from another key, a changed answer | `go/oa` | all refused |
+| A store's endpoint fed any body, sealed or plain | `FuzzServe` | 1.9 million inputs, no panic, no 5xx |
+| Opening sealed messages, canonical JSON, strict JSON | `FuzzOpen`, `FuzzCanonical`, `FuzzCheckJSON` | 8.3 and 1.6 million inputs; strict JSON fuzzed until clean after one fix |
+| The three SDKs on the same keys, signatures, handshakes, sealed bytes and canonical forms | [`conformance/`](conformance) | TypeScript and PHP pass (PHP 37 of 37) |
+| Go against a TypeScript store and a PHP store, on the wire | `go test -tags interop ./oa` | pass, hybrid and classic |
+| Every JSON example in the spec, and the schemas | `TestSchemasAndSpecExamples` | pass |
+| Known vulnerabilities in dependencies and the toolchain | `govulncheck` on Go 1.27.5 | none |
+
+**Not done yet:** a formal model (Tamarin or ProVerif) of the hello or the base session; a review of `paragonie/pqcrypto_compat`; anyone but us writing tests. The combiner, the hello's authentication, early data, GCM nonce budgets and ticket budgets are open questions in [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md).
+
+**Run it all yourself** (Go 1.27.5 or later):
 
 ```bash
 cd go && go vet ./... && go test -race ./... && go test -tags interop ./oa
-```
-
-```bash
+cd go && go test -run '^$' -fuzz FuzzServe -fuzztime 5m ./oa
 cd ts && bun install && bun test && bunx tsc --noEmit
-```
-
-```bash
 cd php && composer install && php tests/vectors.php && php tests/client.php
-```
-
-```bash
 cd bridge && go test -race ./...
+cd bench && go build -o dcp-bench . && ./dcp-bench caps -dir /tmp/caps
 ```
 
-License: [Apache-2.0](LICENSE).
+## The name
+
+We published this as «Open Action» on 2026-12-08 and renamed it DCP two days later. The first identifiers stay as they were (`io.github.sefiddev/open-action`, `/.well-known/open-action.json`, the `oa/…` methods), because that string is also the domain separator of every signature: renaming it would have broken every key already out there. What DCP added is named `dcp/…`, and a store built on the draft works with every DCP agent unchanged. This repository used to be `sefiddev/open-action-protocol`; GitHub forwards the old address.
+
+## License
+
+[Apache-2.0](LICENSE).
