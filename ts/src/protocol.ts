@@ -3,6 +3,7 @@
 // any runtime with the Fetch API. Same wire as the Go SDK's package oa.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonicalOf, canonicalWithout, checkJSON } from "./canon.ts";
+import { jwkOf, SIG_PROFILE, SIG_WINDOW_S, signJWS, TYP_IDENTITY, TYP_RECEIPT, verifyJWS, verifyRequest } from "./sig.ts";
 import {
   acceptHello,
   acceptSession,
@@ -255,6 +256,19 @@ export function signClaims(c: Omit<Claims, "iat" | "exp" | "aud" | "sig">, agent
 
 // ---- change feed and notices (spec §8)
 
+/** The standard road's identity: the claims as a compact JWS the agent signs (decision 0257). */
+export async function signClaimsJWS(c: Omit<Claims, "iat" | "exp" | "aud" | "sig">, agent: Identity, aud: string, now = Math.floor(Date.now() / 1000)): Promise<string> {
+  return signJWS(agent, JSON.stringify({ ...c, iat: now, exp: now + MAX_IDENTITY_S, aud }), TYP_IDENTITY);
+}
+
+export async function verifyClaimsJWS(jws: string, agent: PublicIdentity, aud: string, now = Math.floor(Date.now() / 1000)): Promise<Claims> {
+  const c = JSON.parse(new TextDecoder().decode(await verifyJWS(jws, agent, TYP_IDENTITY))) as Claims;
+  const life = c.exp - c.iat;
+  if (c.aud !== aud || life <= 0 || life > MAX_IDENTITY_S || now > c.exp || now + MAX_SKEW_S < c.iat) throw new Error("open action: identity refused");
+  if (!c.sub && !c.phone && !c.email) throw new Error("open action: identity refused");
+  return c;
+}
+
 export interface Change {
   id: string;
   version: string;
@@ -454,6 +468,9 @@ export class OpenActionServer {
         ...(o.interventions?.length ? { interventions: o.interventions } : {}),
         // a business that speaks DCP 1.0 in full (§13) says so, signed with the rest; an agent uses §13 only then
         ...(o.legacy === "draft" ? {} : { dcp: "1" }),
+        // the standard road (decision 0257): RFC 9421 signatures over TLS, its key as a JWK named by its thumbprint
+        signatures: SIG_PROFILE,
+        signing_keys: [jwkOf(o.identity.public())],
       },
       o.identity,
       o.previousIdentity,
@@ -483,6 +500,20 @@ export class OpenActionServer {
     const path = new URL(req.url).pathname;
     const origin = req.headers.get("origin");
     if (origin && !(this.o.allowOrigins ?? []).includes(origin)) return new Response("origin not allowed", { status: 403 });
+    if (req.headers.has("signature-input")) {
+      // the standard road (decision 0257): RFC 9421 signed, over TLS, answered in plain JSON; nothing kept per agent
+      let signer: string, sigId: string;
+      try {
+        ({ signer, sigId } = await verifyRequest("POST", req.url, req.headers, buf, async (url) => (await this.o.agents(url))?.sign ?? null));
+      } catch (e) {
+        this.log("warn", "open action: signature refused", { err: String(e) });
+        return json(rpcErr(null, Code.refused, "signature refused"), 401);
+      }
+      const text = new TextDecoder().decode(buf);
+      // a write is refused the second time its signature is seen; a read is answered again
+      if (!this.readOnly(text) && (await this.o.replay.seen(signer, sigId, SIG_WINDOW_S))) return json(rpcErr(null, Code.refused, "signature already used"), 401);
+      return json(await this.handle(text, true, signer, req.headers.get("mcp-protocol-version") ?? "", path));
+    }
     if (req.headers.get("content-type") !== SEALED_TYPE) {
       const text = new TextDecoder().decode(buf);
       try {
@@ -530,7 +561,7 @@ export class OpenActionServer {
     return new Response(m.body, { headers: { "content-type": SEALED_TYPE, "oa-session": m.session, "oa-nonce": m.nonce, "oa-time": String(m.time), "cache-control": "no-store" } });
   }
 
-  private async handle(text: string, sess: Session | null, agent: string, header: string, path = "", box?: TicketBox): Promise<RPC> {
+  private async handle(text: string, sess: Session | null | true, agent: string, header: string, path = "", box?: TicketBox): Promise<RPC> {
     let req: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
     try {
       checkJSON(text); // §4.6: refused before anything reads it
@@ -590,7 +621,7 @@ export class OpenActionServer {
             cacheScope: "public",
           });
         case "tools/call":
-          return await this.call(req.id, p, sess !== null, agent);
+          return await this.call(req.id, p, sess !== null, agent, sess === true);
         case "resources/list":
           if (!this.o.knowledge) return rpcErr(req.id, Code.noMethod, "no knowledge");
           return done(await this.o.knowledge.list(String(p.cursor ?? "")));
@@ -694,7 +725,7 @@ export class OpenActionServer {
     }
   }
 
-  private async call(id: unknown, p: Record<string, unknown>, sealed: boolean, agent: string): Promise<RPC> {
+  private async call(id: unknown, p: Record<string, unknown>, sealed: boolean, agent: string, signed = false): Promise<RPC> {
     let refOut = "";
     const t = this.tools.get(String(p.name ?? ""));
     if (!t) return rpcErr(id, Code.invalidParams, "unknown tool");
@@ -714,9 +745,19 @@ export class OpenActionServer {
       if (!sealed) return rpcErr(id, Code.sessionNeeded, "an identity travels only sealed");
       const a = await this.o.agents(agent);
       if (!a) return rpcErr(id, Code.refused, "unknown agent");
+      if (typeof meta[META_IDENTITY] === "string") {
+        // the standard road (decision 0257): the identity as a JWS the agent signed; nothing is held for it
+        try {
+          call.identity = await verifyClaimsJWS(meta[META_IDENTITY] as string, a.sign, this.o.host);
+        } catch {
+          return ok(id, answer(needs("signin", "The sign-in is not valid any more; sign in again.")));
+        }
+      }
       const idv = meta[META_IDENTITY] as Record<string, unknown>;
       const ref = this.full && this.tickets && idv && typeof idv.ref === "string" && Object.keys(idv).length === 1 ? (idv.ref as string) : "";
-      if (ref) {
+      if (call.identity) {
+        /* verified as a JWS above */
+      } else if (ref) {
         // §4.7.1 with §4.8: the identity this business verified, sealed for this agent; nothing kept here
         const cj = ref.startsWith("r2.") ? await this.tickets!.openRef(ref, agent) : null;
         const held = cj ? (JSON.parse(cj) as Claims) : null;
@@ -774,8 +815,10 @@ export class OpenActionServer {
     // a receipt for what the person said yes to: the business's signature over the request and its answer (§13.4)
     if (this.full && sealed && t.meta.confirm === "yes" && res.structuredContent?.status === "done") {
       const time = Math.floor(Date.now() / 1000);
-      const sig = this.o.identity.sign("receipt", receiptBytes(agent, this.o.host, t.name, call.args, res.structuredContent, time));
-      res = { ...res, _meta: { ...(res._meta ?? {}), [META_RECEIPT]: { time, sig } } };
+      const bytes = receiptBytes(agent, this.o.host, t.name, call.args, res.structuredContent, time);
+      // the standard road (decision 0257): the receipt as a JWS over the same bytes
+      const rc = signed ? { time, jws: await signJWS(this.o.identity, bytes, TYP_RECEIPT) } : { time, sig: this.o.identity.sign("receipt", bytes) };
+      res = { ...res, _meta: { ...(res._meta ?? {}), [META_RECEIPT]: rc } };
     }
     if (refOut) res = { ...res, _meta: { ...(res._meta ?? {}), [META_IDENTITY]: { ref: refOut } } };
     if (res._meta === undefined) delete res._meta;

@@ -96,7 +96,7 @@ func TestTicketsFourInstancesNoSharedState(t *testing.T) {
 		s.Host = strings.TrimPrefix(ts.URL, "http://")
 	}
 	tp := &tap{base: http.DefaultTransport}
-	c := &Client{Identity: w.client.Identity, AgentURL: w.client.AgentURL, PQ: "preferred", Pins: &MemoryPins{}, HTTP: &http.Client{Transport: tp}}
+	c := &Client{Identity: w.client.Identity, AgentURL: w.client.AgentURL, PQ: "preferred", Pins: &MemoryPins{}, Road: "sealed", HTTP: &http.Client{Transport: tp}}
 	site, err := c.Discover(ctx, ts.URL+WellKnown)
 	if err != nil {
 		t.Fatal(err)

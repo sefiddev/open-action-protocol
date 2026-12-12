@@ -246,6 +246,7 @@ func (s *Server) setup() {
 		}
 		d.Keys.Sign = []Key{{KID: s.SignKID, Alg: s.Identity.Public().Alg, Pub: s.Identity.Public().Encode()}}
 		d.Keys.KEM = nil
+		d.Signatures, d.SigningKeys = SigProfile, []oacrypto.JWK{s.Identity.Public().JWK()}
 		kids := make([]string, 0, len(s.KEMs))
 		for kid := range s.KEMs {
 			kids = append(kids, kid)
@@ -323,6 +324,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
+	if r.Header.Get("Signature-Input") != "" {
+		s.serveSigned(ctx, w, r, body, path)
+		return
+	}
 	if r.Header.Get("Content-Type") != SealedType {
 		var probe struct {
 			ID     json.RawMessage `json:"id"`
@@ -336,7 +341,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("OA-Tickets") == "1" && s.tickets != nil {
 			ctx = context.WithValue(ctx, ticketKey{}, &ticketOut) // §4.8: this agent carries its session
 		}
-		resp := s.handle(ctx, body, nil, "", r.Header.Get("MCP-Protocol-Version"))
+		resp := s.handle(ctx, body, false, "", r.Header.Get("MCP-Protocol-Version"))
 		if ticketOut != "" {
 			w.Header().Set("OA-Ticket", ticketOut)
 		}
@@ -394,7 +399,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, rpcErr(nil, CodeSessionUnknown, "message refused"))
 		return
 	}
-	resp := s.handle(ctx, plain, sess, agent, "")
+	resp := s.handle(ctx, plain, true, agent, "")
 	out, _ := json.Marshal(resp)
 	m, err := sess.Seal(r.Method, path, out, s.now())
 	if err != nil {
@@ -402,6 +407,46 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeSealed(w, m)
+}
+
+// serveSigned answers a request on the standard road (decision 0257): RFC 9421 signed, over TLS, answered in plain
+// JSON. The caller is the agent named by Signature-Agent; nothing is kept per agent.
+func (s *Server) serveSigned(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, path string) {
+	agent, sigID, err := VerifyRequest(ctx, r, body, path, s.agentKey, s.now())
+	if err != nil {
+		s.log().Warn("open action: signature refused", "err", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(rpcErr(nil, CodeRefused, "signature refused"))
+		return
+	}
+	// a write is refused the second time its signature is seen; a read is answered again (the answer goes to the
+	// same agent over TLS, a replay changes nothing), so most of a store's day keeps no record at all
+	if s.Replay != nil && (s.GuardReads || !s.readOnly(body)) && s.Replay.Seen(agent, sigID, SigWindow) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(rpcErr(nil, CodeRefused, "signature already used"))
+		return
+	}
+	resp := s.handle(context.WithValue(ctx, signedKey{}, true), body, true, agent, r.Header.Get("MCP-Protocol-Version"))
+	writeJSON(w, resp)
+}
+
+type signedKey struct{}
+
+// signedRoadCall says whether this call came on the standard road (decision 0257).
+func signedRoadCall(ctx context.Context) bool { v, _ := ctx.Value(signedKey{}).(bool); return v }
+
+// agentKey finds a calling agent's key through Agents (pinned, or fetched and pinned on first contact).
+func (s *Server) agentKey(ctx context.Context, url, _ string) (oacrypto.PublicIdentity, error) {
+	if s.Agents == nil {
+		return oacrypto.PublicIdentity{}, errors.New("open action: no agents known")
+	}
+	a, err := s.Agents.Agent(ctx, url)
+	if err != nil {
+		return oacrypto.PublicIdentity{}, err
+	}
+	return a.Sign, nil
 }
 
 // SealedType is the content type of a sealed message.
@@ -467,7 +512,7 @@ func checkMeta(req Request, header string) *Response {
 
 // handle answers one JSON-RPC message; sess is nil for a plain (unsealed) one. header is the plain request's
 // MCP-Protocol-Version header ("" inside a sealed message, where only _meta counts).
-func (s *Server) handle(ctx context.Context, body []byte, sess *oacrypto.Session, agent, header string) *Response {
+func (s *Server) handle(ctx context.Context, body []byte, authed bool, agent, header string) *Response {
 	var req Request
 	// §4.6: a request two parsers could read differently (a key twice, an integer a double cannot hold, a lone
 	// surrogate) is refused before anything reads it
@@ -485,7 +530,7 @@ func (s *Server) handle(ctx context.Context, body []byte, sess *oacrypto.Session
 			return bad
 		}
 	}
-	sealed := sess != nil
+	sealed := authed // a sealed session or an RFC 9421 signature: the caller is a known agent
 	switch req.Method {
 	case "ping":
 		return ok(req.ID, struct{}{})
@@ -649,7 +694,12 @@ func (s *Server) call(ctx context.Context, req Request, sealed bool, agent strin
 		}
 		// 1.1 (§4.7.1): a reference to an identity this agent already proved, or the full identity, verified once
 		// and held until it expires
-		if s.draft() {
+		if jws := jwsOf(id); jws != "" {
+			// the standard road (decision 0257): the identity as a JWS the agent signed; nothing is held for it
+			if c.Identity, err = VerifyClaimsJWS(jws, a.Sign, s.Host, s.now()); err != nil {
+				return ok(req.ID, Answer(Needs(ReasonSignin, "The sign-in is not valid any more; sign in again.", nil)))
+			}
+		} else if s.draft() {
 			if c.Identity, err = VerifyClaims(id, a.Sign, s.Host, s.now()); err != nil {
 				return ok(req.ID, Answer(Needs(ReasonSignin, "The sign-in is not valid any more; sign in again.", nil)))
 			}
@@ -764,11 +814,17 @@ func (s *Server) call(ctx context.Context, req Request, sealed bool, agent strin
 	if s.full() && sealed && t.Meta.Confirm == "yes" && res.StructuredContent != nil && res.StructuredContent.Status == StatusDone {
 		now := s.now().Unix()
 		if body, err := receiptBytes(agent, s.Host, p.Name, c.Args, res.StructuredContent, now); err == nil {
-			if sig, err := s.Identity.Sign(PurposeReceipt, body); err == nil {
+			rc := Receipt{Time: now}
+			if signedRoadCall(ctx) {
+				rc.JWS, err = SignJWS(s.Identity, body, TypReceipt) // the standard road (decision 0257)
+			} else {
+				rc.Sig, err = s.Identity.Sign(PurposeReceipt, body)
+			}
+			if err == nil {
 				if res.Meta == nil {
 					res.Meta = map[string]json.RawMessage{}
 				}
-				res.Meta[MetaReceipt] = raw(Receipt{Time: now, Sig: sig})
+				res.Meta[MetaReceipt] = raw(rc)
 			}
 		}
 	}

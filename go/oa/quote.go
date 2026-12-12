@@ -60,6 +60,10 @@ func (s *Server) SealQuote(q map[string]any) (map[string]any, error) {
 	if out["sig"], err = s.Identity.Sign(oacrypto.PurposeQuote, signed); err != nil {
 		return nil, err
 	}
+	// the standard road (decision 0257): the same terms as a JWS, the form AP2 uses for a merchant's authorization
+	if out["jws"], err = SignJWS(s.Identity, signed, TypQuote); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -74,7 +78,7 @@ func (s *Server) OpenQuote(raw json.RawMessage) (map[string]any, error) {
 		return nil, ErrQuote
 	}
 	mac, _ := q["mac"].(string)
-	body, err := quoteWithout(q, "mac", "sig")
+	body, err := quoteWithout(q, "mac", "sig", "jws")
 	if err != nil || mac == "" || !s.tickets.CheckQuoteMAC(body, mac, s.now()) {
 		return nil, ErrQuote
 	}
@@ -96,10 +100,19 @@ func VerifyQuote(site *Site, raw json.RawMessage, now time.Time) (map[string]any
 	if json.Unmarshal(raw, &q) != nil || q == nil {
 		return nil, ErrQuote
 	}
-	sig, _ := q["sig"].(string)
-	body, err := quoteWithout(q, "sig")
-	if err != nil || key.Verify(oacrypto.PurposeQuote, body, sig) != nil {
-		return nil, ErrQuote
+	if jws, _ := q["jws"].(string); jws != "" {
+		// the standard road: the JWS is the business's word; the terms beside it must be exactly what it signed
+		payload, err := VerifyJWS(jws, key.Ed25519(), TypQuote)
+		body, cerr := quoteWithout(q, "sig", "jws")
+		if err != nil || cerr != nil || string(payload) != string(body) {
+			return nil, ErrQuote
+		}
+	} else {
+		sig, _ := q["sig"].(string)
+		body, err := quoteWithout(q, "sig")
+		if err != nil || key.Verify(oacrypto.PurposeQuote, body, sig) != nil {
+			return nil, ErrQuote
+		}
 	}
 	exp, _ := q["expires"].(string)
 	if t, err := time.Parse(time.RFC3339, exp); err != nil || !now.Before(t) {

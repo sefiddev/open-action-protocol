@@ -6,7 +6,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dest="${1:?dest dir}"
 (cd "$root/php" && [ -d vendor/paragonie/pqcrypto_compat ] || composer install -q --no-interaction)
 mkdir -p "$dest/pq"
-for f in Canon.php Crypto.php Server.php Client.php; do
+for f in Canon.php Crypto.php Server.php Client.php Sig.php; do
   sum=$(shasum -a 256 "$root/php/src/$f" | cut -d' ' -f1)
   { echo "<?php"; echo "// Vendored from github.com/sefiddev/open-action-protocol php/src/$f, sha256 $sum. Do not edit here."; tail -n +2 "$root/php/src/$f"; } > "$dest/$f"
 done

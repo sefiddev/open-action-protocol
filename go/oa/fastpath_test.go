@@ -386,7 +386,7 @@ func TestIdempotencySharedAcrossInstances(t *testing.T) {
 		s.Doc.Endpoint = ts.URL + "/oa"
 		s.Host = strings.TrimPrefix(ts.URL, "http://")
 	}
-	c := &Client{Identity: w.client.Identity, AgentURL: w.client.AgentURL, PQ: "preferred", Pins: &MemoryPins{}}
+	c := &Client{Identity: w.client.Identity, AgentURL: w.client.AgentURL, PQ: "preferred", Pins: &MemoryPins{}, Road: "sealed"}
 	site, err := c.Discover(ctx, ts.URL+WellKnown)
 	if err != nil {
 		t.Fatal(err)

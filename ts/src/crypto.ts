@@ -86,6 +86,10 @@ export class Identity {
     const ed = ed25519.getPublicKey(this.edSeed);
     return new PublicIdentity(this.hybrid ? SIGN_HYBRID : SIGN_CLASSIC, ed, this.mlPublic);
   }
+  /** The Ed25519 half, the key the standard road signs with (RFC 9421, JWS; decision 0257). */
+  ed25519Seed(): Uint8Array {
+    return this.edSeed;
+  }
   sign(purpose: Purpose, payload: Uint8Array | string): string {
     const msg = signedMessage(purpose, typeof payload === "string" ? enc.encode(payload) : payload);
     const edSig = ed25519.sign(msg, this.edSeed);
@@ -105,6 +109,10 @@ export class PublicIdentity {
   }
   encode(): string {
     return b64(this.ml ? cat(this.ed, this.ml) : this.ed);
+  }
+  /** The Ed25519 half (decision 0257). */
+  ed25519(): Uint8Array {
+    return this.ed;
   }
   static parse(alg: string, pub: string): PublicIdentity {
     const raw = unb64(pub);

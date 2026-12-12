@@ -56,6 +56,9 @@ type Client struct {
 	HTTP     *http.Client
 	Pins     Pins
 	Now      func() time.Time
+	// Road picks how calls that need a known agent travel: "" takes the standard road (RFC 9421 over TLS, decision
+	// 0257) when the business offers it, else the sealed session; "sealed" keeps the sealed session.
+	Road string
 
 	mu       sync.Mutex
 	sites    map[string]*Site
@@ -395,6 +398,9 @@ func (c *Client) sealedOpt(ctx context.Context, s *Site, method string, params, 
 	if err != nil {
 		return err
 	}
+	if c.signedRoad(s) {
+		return c.signedSend(ctx, s, method, body, out)
+	}
 	if early && s.Doc.DCP == "1" && !c.hasSession(s) {
 		answered, err := c.hello(ctx, s, body, out)
 		if err != nil || answered {
@@ -484,6 +490,19 @@ func (c *Client) Call(ctx context.Context, s *Site, tool string, args any, o Cal
 	} else {
 		// 1.1 (§4.7.1): the reference this business gave for the identity when it holds one, else the full signed
 		// identity; a business that lost the reference says so and gets the full identity once
+		if c.signedRoad(s) {
+			// the standard road (decision 0257): the identity as a JWS, verified on every call, held nowhere
+			claims, cerr := SignClaimsJWS(*o.Identity, c.Identity, s.Endpoint.Host, c.now())
+			if cerr != nil {
+				return nil, cerr
+			}
+			p.Meta[MetaIdentity] = claims
+			res = CallResult{}
+			if err := c.sealedOpt(ctx, s, "tools/call", p, &res, early); err != nil {
+				return nil, err
+			}
+			return &res, nil
+		}
 		for try := 0; try < 2; try++ {
 			claims, key, ref, cerr := c.claimsFor(s.Endpoint.Host, s.URL, *o.Identity)
 			if cerr != nil {
@@ -567,3 +586,34 @@ func (c *Client) Forget(siteURL string) {
 	delete(c.sites, siteURL)
 	c.mu.Unlock()
 }
+
+// signedRoad says whether calls to this business take the standard road (decision 0257).
+func (c *Client) signedRoad(s *Site) bool {
+	return c.Road != "sealed" && s.Doc.Signatures == SigProfile && c.Identity != nil && c.AgentURL != ""
+}
+
+// signedSend sends one call signed with RFC 9421 over TLS and reads the plain answer.
+func (c *Client) signedSend(ctx context.Context, s *Site, method string, body []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", MCPVersion)
+	req.Header.Set("Mcp-Method", method)
+	if err := SignRequest(req, c.Identity, c.AgentURL); err != nil {
+		return err
+	}
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	rb, err := io.ReadAll(io.LimitReader(resp.Body, 8*MaxBody))
+	if err != nil {
+		return err
+	}
+	return decode(rb, out)
+}
+

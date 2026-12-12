@@ -33,6 +33,6 @@ http.Handle("/bridge/shop.example/", http.StripPrefix("/bridge/shop.example", b.
 
 **Limits:** 64 kB a request; `Idempotency-Key` honoured for a day (another body with the same key is 409); 3 sign-in codes a checkout and 5 an hour for one email or phone; checkouts kept a day (`Sessions`, memory by default).
 
-**Security, said plainly:** the outside agent gets its own protocol's protection, not DCP's, because the bridge is the TLS end of that side and reads what it carries. The road from the bridge to the store stays sealed. Run the bridge only for stores that asked for it: it fetches no address but the store's own.
+**Security, said plainly:** the outside agent gets its own protocol's protection, not DCP's, because the bridge is the TLS end of that side and reads what it carries. The road from the bridge to the store is DCP's signed road (RFC 9421 over TLS, spec §4.0), or the sealed one for a store that has not moved yet. Run the bridge only for stores that asked for it: it fetches no address but the store's own.
 
 Tests: `go test -race ./...` (a DCP store in memory; UCP, ACP and MCP journeys to the pay link, the page in Persian, the limits, the address form and every refusal of a code).

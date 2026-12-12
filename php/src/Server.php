@@ -179,6 +179,8 @@ final class Protocol
 
 final class Server
 {
+    /** this request came on the standard road (decision 0257) */
+    private $signedRoad = false;
     private $o;
     private $tools = array();
     /** §4.8: this request's agent carries its session (OA-Tickets: 1), and the ticket made for it */
@@ -231,6 +233,9 @@ final class Server
             if (!empty($this->o['interventions'])) $doc['interventions'] = array_values($this->o['interventions']); // §3.4
             // a business that speaks DCP 1.0's fast path (§13) says so, signed with the rest; an agent uses it only then
             if ($this->full()) $doc['dcp'] = '1';
+            // the standard road (decision 0257): RFC 9421 signatures over TLS, the key as a JWK named by its thumbprint
+            $doc['signatures'] = Sig::PROFILE;
+            $doc['signing_keys'] = array(Sig::jwk($this->o['identity']->ed25519Public()));
             $identity = $this->o['identity'];
             $prev = $this->o['previousIdentity'] ?? null; // §3.3: the old identity vouches for this one after a key change
             $make = function () use ($doc, $identity, $prev) { return Protocol::signDocument($doc, $identity, null, $prev); };
@@ -302,6 +307,25 @@ final class Server
         if (strlen($body) > Protocol::MAX_BODY) return array(413, array(), 'too large');
         $origin = $headers['origin'] ?? '';
         if ($origin !== '' && !in_array($origin, $this->o['allowOrigins'] ?? array(), true)) return array(403, array(), 'origin not allowed');
+        if (isset($headers['signature-input'])) {
+            // the standard road (decision 0257): RFC 9421 signed, over TLS, answered in plain JSON; nothing kept per agent
+            $agents = $this->o['agents'];
+            try {
+                list($signer, $sigId) = Sig::verify('POST', (string) ($headers['host'] ?? ''), $path, $headers, $body, function ($url, $kid) use ($agents) {
+                    $a = call_user_func($agents, $url);
+                    return is_array($a) ? ($a['sign'] ?? null) : null;
+                });
+            } catch (\Throwable $e) {
+                $this->log('warning', 'open action: signature refused: ' . $e->getMessage());
+                return self::json(401, self::err(null, Protocol::E_REFUSED, 'signature refused'));
+            }
+            // a write is refused the second time its signature is seen; a read is answered again
+            if (isset($this->o['seen']) && !$this->readOnly($body) && call_user_func($this->o['seen'], $signer, $sigId, Sig::WINDOW)) {
+                return self::json(401, self::err(null, Protocol::E_REFUSED, 'signature already used'));
+            }
+            $this->signedRoad = true;
+            return self::json(200, $this->dispatch($body, true, $signer, (string) ($headers['mcp-protocol-version'] ?? ''), $path));
+        }
         if (($headers['content-type'] ?? '') !== Protocol::SEALED_TYPE) {
             $probe = json_decode($body, true);
             if (is_array($probe) && !array_key_exists('id', $probe) && is_string($probe['method'] ?? null) && strpos($probe['method'], 'notifications/') === 0) {
@@ -471,12 +495,23 @@ final class Server
             // the claims exactly as sent
             $obj = json_decode($text, false);
             $idv = $obj->params->_meta->{Protocol::META_IDENTITY};
+            if (is_string($idv)) {
+                // the standard road (decision 0257): the identity as a JWS the agent signed; nothing is held for it
+                try {
+                    $call['identity'] = Sig::verifyClaimsJWS($idv, $a['sign'], $this->o['host']);
+                } catch (\Throwable $e) {
+                    return self::ok($id, Protocol::answer(Protocol::needs('signin', 'The sign-in is not valid any more; sign in again.')));
+                }
+                $idv = null;
+            }
             // §4.7.1: a reference to an identity this agent already proved, or the full identity, verified once and held
             // until it expires (the ids option); without it, every call's identity is verified, as in the draft. In pure
             // PHP a hybrid verification is about 10 ms of a small host's vCPU (DCP lightness, 2026-12-12).
             $ids = $this->full() && isset($this->o['ids']) ? $this->o['ids'] : null;
             $sealedRefs = $this->full() && $this->tickets !== null;
-            if (is_object($idv) && isset($idv->ref) && count(get_object_vars($idv)) === 1 && ($sealedRefs || $ids)) {
+            if ($idv === null) {
+                /* verified as a JWS above */
+            } elseif (is_object($idv) && isset($idv->ref) && count(get_object_vars($idv)) === 1 && ($sealedRefs || $ids)) {
                 $ref = (string) $idv->ref;
                 if ($sealedRefs && strpos($ref, 'r2.') === 0) {
                     // §4.7.1 with §4.8: the identity this business verified, sealed for this agent; nothing kept here
@@ -572,7 +607,8 @@ final class Server
             $body = Canon::text('{"agent":' . Protocol::jsonText($agent) . ',"arguments":' . $argsJson . ',"business":' . Protocol::jsonText($this->o['host'])
                 . ',"result":' . Protocol::jsonText($res['structuredContent']) . ',"time":' . $time . ',"tool":' . Protocol::jsonText($t['name']) . '}');
             if (!isset($res['_meta']) || !is_array($res['_meta'])) $res['_meta'] = array();
-            $res['_meta'][Protocol::META_RECEIPT] = array('time' => $time, 'sig' => $this->o['identity']->sign('receipt', $body));
+            // the standard road (decision 0257): the receipt as a JWS over the same bytes
+            $res['_meta'][Protocol::META_RECEIPT] = $this->signedRoad ? array('time' => $time, 'jws' => Sig::signJWS($this->o['identity'], $body, Sig::TYP_RECEIPT)) : array('time' => $time, 'sig' => $this->o['identity']->sign('receipt', $body));
         }
         if (isset($refOut)) {
             if (!isset($res['_meta']) || !is_array($res['_meta'])) $res['_meta'] = array();

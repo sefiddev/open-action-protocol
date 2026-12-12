@@ -44,6 +44,11 @@ type Document struct {
 	// Rotation is the previous identity key vouching for the new first key, published for at least 7 days after a
 	// key change, so every party that pinned the old key moves its pin to the new one (spec §3.3)
 	Rotation *Rotation `json:"rotation,omitempty"`
+	// Signatures is "rfc9421" when the party takes and makes RFC 9421 HTTP Message Signatures (decision 0257): the
+	// standard road, over TLS 1.3, in place of the sealed session. SigningKeys are its keys as JWKs (RFC 7517, 8037),
+	// named by their RFC 7638 thumbprints, the way UCP profiles and Web Bot Auth publish keys.
+	Signatures  string         `json:"signatures,omitempty"`
+	SigningKeys []oacrypto.JWK `json:"signing_keys,omitempty"`
 	Issued   string    `json:"issued"`
 	Sig      string    `json:"sig,omitempty"`
 }

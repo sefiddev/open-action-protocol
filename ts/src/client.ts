@@ -1,6 +1,7 @@
 // An Open Action agent in TypeScript (spec §3.1, two ways): a business uses it to call another party's endpoint, for
 // example a shop telling its assistant that a payment went through. Discovery with pinning, the hybrid handshake,
 // sealed calls, MCP's per-request _meta. Same wire as the Go client.
+import { signRequest, SIG_PROFILE } from "./sig.ts";
 import { Identity, needHybrid, openSession, PublicIdentity, Session, type OpenAnswer, type PQ } from "./crypto.ts";
 import { safeFetch } from "./fetch.ts";
 import { EXTENSION, MCP_VERSION, META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION, SEALED_TYPE, hybridKeys, verifyDocument, type CallResult, type DiscoveryDoc } from "./protocol.ts";
@@ -43,6 +44,9 @@ export interface ClientOptions {
   pins: Pins;
   fetch?: typeof fetch;
   clientName?: string;
+  /** "" (default): the standard road (RFC 9421 over TLS, decision 0257) when the business offers it, else the sealed
+   *  session; "sealed" keeps the sealed session. */
+  road?: "" | "sealed";
 }
 
 const MCP_METHODS = new Set(["server/discover", "tools/list", "tools/call", "resources/list", "resources/read"]);
@@ -139,6 +143,11 @@ export class OpenActionClient {
   async call(docURL: string, tool: string, args: Record<string, unknown>, meta: Record<string, unknown> = {}): Promise<CallResult> {
     const site = await this.discover(docURL);
     const body = this.request("tools/call", { name: tool, arguments: args, _meta: meta });
+    if (this.o.road !== "sealed" && site.doc.signatures === SIG_PROFILE) {
+      const h = await signRequest("POST", site.endpoint, body, this.o.identity, this.o.agentURL, { "content-type": "application/json", "mcp-protocol-version": MCP_VERSION, "mcp-method": "tools/call" });
+      const r = await this.f(site.endpoint, { method: "POST", body, headers: h, signal: AbortSignal.timeout(20_000) });
+      return OpenActionClient.decode(await r.text()) as CallResult;
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       const sess = await this.session(site, attempt > 0);
       const path = site.endpoint.pathname;

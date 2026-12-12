@@ -7,6 +7,7 @@ import (
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -305,4 +306,47 @@ func ParsePublicKEM(alg, pub string) (PublicKEM, error) {
 		return PublicKEM{Alg: alg, x: x, ml: ml}, nil
 	}
 	return PublicKEM{}, fmt.Errorf("oacrypto: unknown kem alg %q", alg)
+}
+
+// Ed25519 is the identity's Ed25519 half: the key the standard road signs with (RFC 9421, JWS; decision 0257).
+func (id *Identity) Ed25519() ed25519.PrivateKey { return id.ed }
+
+// Ed25519 is the published key's Ed25519 half.
+func (p PublicIdentity) Ed25519() ed25519.PublicKey { return p.ed }
+
+// JWK is a public key as RFC 7517 publishes it.
+type JWK struct {
+	Kty string `json:"kty"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Kid string `json:"kid"`
+	Use string `json:"use,omitempty"`
+	Alg string `json:"alg,omitempty"`
+}
+
+// JWK is the Ed25519 half as an OKP JWK (RFC 8037), its kid the RFC 7638 thumbprint, as Web Bot Auth names keys.
+func (p PublicIdentity) JWK() JWK {
+	x := b64.EncodeToString(p.ed)
+	return JWK{Kty: "OKP", Crv: "Ed25519", X: x, Kid: Thumbprint(x), Use: "sig", Alg: "EdDSA"}
+}
+
+// Thumbprint is the RFC 7638 thumbprint of an Ed25519 OKP key given its base64url x.
+func Thumbprint(x string) string {
+	sum := sha256.Sum256([]byte(`{"crv":"Ed25519","kty":"OKP","x":"` + x + `"}`))
+	return b64.EncodeToString(sum[:])
+}
+
+// ParseJWK reads an OKP Ed25519 JWK and checks its kid is its thumbprint.
+func ParseJWK(k JWK) (ed25519.PublicKey, error) {
+	if k.Kty != "OKP" || k.Crv != "Ed25519" {
+		return nil, errors.New("oacrypto: not an Ed25519 key")
+	}
+	raw, err := b64.DecodeString(k.X)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, errors.New("oacrypto: bad Ed25519 key")
+	}
+	if k.Kid != "" && k.Kid != Thumbprint(k.X) {
+		return nil, errors.New("oacrypto: kid is not the key's thumbprint")
+	}
+	return ed25519.PublicKey(raw), nil
 }

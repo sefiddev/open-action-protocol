@@ -109,7 +109,7 @@ func newWorldRev(t testing.TB, bizHybrid, agentHybrid bool, agentPQ, rev string)
 	}
 	mux.Handle("/oa", w.srv)
 	mux.HandleFunc(WellKnown, w.srv.ServeDiscovery)
-	w.client = &Client{Identity: agentID, AgentURL: agentURL, PQ: agentPQ, Pins: &MemoryPins{}}
+	w.client = &Client{Identity: agentID, AgentURL: agentURL, PQ: agentPQ, Pins: &MemoryPins{}, Road: "sealed"}
 	site, err := w.client.Discover(context.Background(), w.ts.URL+WellKnown)
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@
 
 > **The agent-to-business standard, both ways.** An open, post-quantum way for AI agents to act with any business, and for the business to answer back on its own — read its knowledge, use its tools, buy, book, track, built on the Model Context Protocol.
 
+- **Status (2026-12-12, decision 0257):** security moved to the standard road of §4.0: TLS 1.3 with hybrid X25519MLKEM768, RFC 9421 HTTP Message Signatures, JWKs and JWS, the parts UCP and Web Bot Auth use. The sealed road of §4.1 to §4.5, §4.8 and §13.1 keeps answering during the move and is retired on a date this line will give; a party chooses the standard road by publishing `"signatures": "rfc9421"`. Rule 1 holds for the commerce, tools, envelope and changes; for the security layer it gives way to this decision, because security a reviewer must study from scratch is a risk the standard road does not have.
 - **Status:** version 1.0, 2026-12-10. The base (§0 to §12) runs in production between the Sefid assistant and an online bookshop since 2026-12-08. The hello of §13.1 is implemented and tested in the Go SDK and has not yet had an outside cryptographic review; until it has, a business MAY leave §13 off and loses nothing but speed.
 - **Builds on:** [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). DCP is an MCP **extension**, `io.github.sefiddev/open-action` (see the note on the name above) (a reversed domain the authors control, as MCP asks of extension identifiers). It is never a fork: any MCP client can call a business's public tools as plain MCP.
 - **License:** Apache-2.0.
@@ -123,7 +124,24 @@ Some steps need the agent to do something with the person besides calling a tool
 - The business reads the agent's list from the document it already pinned at first contact (no new bytes on any call). **When a step needs an intervention the agent did not list, the business answers `needs` or `refused` with `reason.continue`**, its own page, instead of the step.
 - Both lists are signed with the rest of their documents; an absent list means v1 behaviour (a business assumes `continue` only).
 
-## 4. Security: post-quantum first, never stuck
+## 4. Security
+
+### 4.0 The standard road (2026-12-12, decision 0257)
+
+DCP uses the security the web already reviews and runs. Nothing in this section is DCP's own.
+
+- **Transport:** HTTPS with TLS 1.3. A party SHOULD offer the hybrid key exchange X25519MLKEM768 (X25519 with ML-KEM-768, FIPS 203), which gives every message post-quantum privacy; Go has it by default since 1.24.
+- **Keys in the document:** a party that takes this road publishes `"signatures": "rfc9421"` and `"signing_keys"`: its Ed25519 keys as JWKs (RFC 7517; `kty` `OKP`, `crv` `Ed25519`, RFC 8037), each `kid` the key's RFC 7638 thumbprint.
+- **Every request is signed** with RFC 9421 HTTP Message Signatures, label `sig1`, algorithm Ed25519, covering exactly `("@method" "@authority" "@path" "content-digest" "signature-agent")` with the parameters `created`, `expires` (at most 60 seconds after `created`), `keyid` (the thumbprint) and `tag="dcp"`; no `alg` parameter. `Content-Digest` is RFC 9530 `sha-256`. `Signature-Agent` carries the signer's document URL as an RFC 8941 string, as Web Bot Auth does. The same holds when a business calls an agent (§3.1) and for notices (§8.2).
+- **Checking:** the receiver takes only this profile; checks the digest against the body it read, the window, the tag, and the signature against the key with that `keyid` in the signer's document (pinned on first contact, §3); then treats the caller as that agent. Such a call counts as sealed everywhere this spec says sealed.
+- **Replays:** a call that changes anything is refused the second time its signature is seen within 60 seconds; a call marked `read` MAY be answered again. Writes still need their idempotency key (§13.2).
+- **Nothing per agent:** there is no session, ticket or reference on this road; each request is verified on its own.
+- **Signed objects inside messages are JWS** (RFC 7515, `alg` `EdDSA`, a `typ` per kind): the person's identity `dcp-identity+jwt` (the claims of §4.7, sent as the compact JWS string in place of the object), the quote `dcp-quote+jws` in its `jws` field (§9.3), the receipt `dcp-receipt+jws` in its `jws` field (§13.4), each over the same bytes the older `sig` signed.
+- **Post-quantum signatures** are not on this road until RFC 9421 registers an ML-DSA algorithm; a party then adds it as a second signature without breaking this one.
+
+The sections below, to §4.9, describe the sealed road of before 2026-12-12; §4.6 (strict JSON), §4.7 (the claims), §4.7.1's scopes and §4.9 (limits) apply to both roads.
+
+## 4.S The sealed road (before 2026-12-12): post-quantum first, never stuck
 
 ### 4.1 Primitives (Go 1.27 standard library; FIPS 203, FIPS 204, RFC 7748, RFC 8032, RFC 5869)
 

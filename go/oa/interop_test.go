@@ -19,80 +19,84 @@ import (
 
 // The Go client against the TypeScript business (conformance/ts-server.ts), on the real wire.
 func TestInteropWithTypeScript(t *testing.T) {
-	for _, hybrid := range []bool{true, false} {
-		name := map[bool]string{true: "hybrid", false: "classic business"}[hybrid]
-		t.Run(name, func(t *testing.T) {
-			agent, _ := oacrypto.NewIdentity(true)
-			cmd := exec.Command("bun", "../../conformance/ts-server.ts")
-			cmd.Env = append(os.Environ(), "OA_AGENT_ALG="+agent.Public().Alg, "OA_AGENT_PUB="+agent.Public().Encode(), "OA_HYBRID="+map[bool]string{true: "1", false: "0"}[hybrid])
-			out, _ := cmd.StdoutPipe()
-			cmd.Stderr = os.Stderr
-			if err := cmd.Start(); err != nil {
-				t.Skip("bun not found:", err)
-			}
-			defer cmd.Process.Kill()
-			line, err := bufio.NewReader(out).ReadString('\n')
-			if err != nil || !strings.HasPrefix(line, "PORT ") {
-				t.Fatalf("ts server: %q %v", line, err)
-			}
-			base := "http://127.0.0.1:" + strings.TrimSpace(strings.TrimPrefix(line, "PORT "))
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			c := &Client{Identity: agent, AgentURL: "https://agent.example/.well-known/open-action.json", PQ: "preferred", Pins: &MemoryPins{}}
-			site, err := c.Discover(ctx, base+WellKnown)
-			if err != nil {
-				t.Fatalf("discover: %v", err)
-			}
-			if site.Doc.HybridKeys() != hybrid {
-				t.Fatalf("hybrid keys %v", site.Doc.HybridKeys())
-			}
-			r, err := c.Call(ctx, site, "products.search", map[string]string{"q": "Shahnameh"}, CallOptions{Plain: true})
-			if err != nil || !strings.Contains(string(r.StructuredContent.Data), "Shahnameh") || r.StructuredContent.Cache.Mode != CacheTTL {
-				t.Fatalf("plain: %+v %v", r, err)
-			}
-			r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 5}, CallOptions{Guest: "guest-1"})
-			if err != nil || r.StructuredContent.Reason.Code != ReasonLimited || !strings.Contains(string(r.StructuredContent.Data), "guest-1") {
-				t.Fatalf("sealed: %+v %v", r, err)
-			}
-			me := &Claims{Phone: "+989120000000", Via: "business"}
-			r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me})
-			if err != nil || !strings.Contains(string(r.StructuredContent.Data), "+989120000000") {
-				t.Fatalf("identity: %+v %v", r, err)
-			}
-			r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{})
-			if r.StructuredContent.Reason.Code != ReasonSignin {
-				t.Fatalf("needs signin: %+v", r.StructuredContent)
-			}
-			r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{Identity: me})
-			if !r.IsError || r.StructuredContent.Reason == nil || r.StructuredContent.Reason.Text != "No orders yet." || len(r.Content) != 0 {
-				t.Fatalf("refused: %+v", r)
-			}
-			r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me})
-			if r.ResultType != "input_required" {
-				t.Fatalf("input: %+v", r)
-			}
-			r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me, Inputs: map[string]json.RawMessage{"postcode": json.RawMessage(`"12345"`)}})
-			if r.StructuredContent.Status != StatusDone {
-				t.Fatalf("input answered: %+v", r)
-			}
-			r, _ = c.Call(ctx, site, "boom", nil, CallOptions{})
-			if r.StructuredContent.Reason.Code != ReasonBusy {
-				t.Fatalf("boom: %+v", r.StructuredContent)
-			}
-			rr, err := c.Read(ctx, site, "kb://shipping", "v4")
-			if err != nil || !rr.NotModified {
-				t.Fatalf("not modified: %+v %v", rr, err)
-			}
-			p, err := c.Changes(ctx, site, "", 1)
-			if err != nil || len(p.Changes) != 1 || p.Changes[0].Version != "v4" || !p.More {
-				t.Fatalf("changes: %+v %v", p, err)
-			}
-			tl, err := c.Tools(ctx, site)
-			if err != nil || len(tl.Tools) != 8 || !tl.Tools[0].OAMeta().Public {
-				t.Fatalf("tools: %+v %v", tl, err)
-			}
-			fastPathTS(t, ctx, c, site, me, base)
-		})
+	for _, road := range []string{"sealed", ""} {
+		for _, hybrid := range []bool{true, false} {
+			name := map[bool]string{true: "hybrid", false: "classic business"}[hybrid] + map[string]string{"sealed": " sealed", "": " signed"}[road]
+			t.Run(name, func(t *testing.T) {
+				agent, _ := oacrypto.NewIdentity(true)
+				cmd := exec.Command("bun", "../../conformance/ts-server.ts")
+				cmd.Env = append(os.Environ(), "OA_AGENT_ALG="+agent.Public().Alg, "OA_AGENT_PUB="+agent.Public().Encode(), "OA_HYBRID="+map[bool]string{true: "1", false: "0"}[hybrid])
+				out, _ := cmd.StdoutPipe()
+				cmd.Stderr = os.Stderr
+				if err := cmd.Start(); err != nil {
+					t.Skip("bun not found:", err)
+				}
+				defer cmd.Process.Kill()
+				line, err := bufio.NewReader(out).ReadString('\n')
+				if err != nil || !strings.HasPrefix(line, "PORT ") {
+					t.Fatalf("ts server: %q %v", line, err)
+				}
+				base := "http://127.0.0.1:" + strings.TrimSpace(strings.TrimPrefix(line, "PORT "))
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				c := &Client{Identity: agent, AgentURL: "https://agent.example/.well-known/open-action.json", PQ: "preferred", Pins: &MemoryPins{}, Road: road}
+				site, err := c.Discover(ctx, base+WellKnown)
+				if err != nil {
+					t.Fatalf("discover: %v", err)
+				}
+				if site.Doc.HybridKeys() != hybrid {
+					t.Fatalf("hybrid keys %v", site.Doc.HybridKeys())
+				}
+				r, err := c.Call(ctx, site, "products.search", map[string]string{"q": "Shahnameh"}, CallOptions{Plain: true})
+				if err != nil || !strings.Contains(string(r.StructuredContent.Data), "Shahnameh") || r.StructuredContent.Cache.Mode != CacheTTL {
+					t.Fatalf("plain: %+v %v", r, err)
+				}
+				r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 5}, CallOptions{Guest: "guest-1"})
+				if err != nil || r.StructuredContent.Reason.Code != ReasonLimited || !strings.Contains(string(r.StructuredContent.Data), "guest-1") {
+					t.Fatalf("sealed: %+v %v", r, err)
+				}
+				me := &Claims{Phone: "+989120000000", Via: "business"}
+				r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me})
+				if err != nil || !strings.Contains(string(r.StructuredContent.Data), "+989120000000") {
+					t.Fatalf("identity: %+v %v", r, err)
+				}
+				r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{})
+				if r.StructuredContent.Reason.Code != ReasonSignin {
+					t.Fatalf("needs signin: %+v", r.StructuredContent)
+				}
+				r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{Identity: me})
+				if !r.IsError || r.StructuredContent.Reason == nil || r.StructuredContent.Reason.Text != "No orders yet." || len(r.Content) != 0 {
+					t.Fatalf("refused: %+v", r)
+				}
+				r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me})
+				if r.ResultType != "input_required" {
+					t.Fatalf("input: %+v", r)
+				}
+				r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me, Inputs: map[string]json.RawMessage{"postcode": json.RawMessage(`"12345"`)}})
+				if r.StructuredContent.Status != StatusDone {
+					t.Fatalf("input answered: %+v", r)
+				}
+				r, _ = c.Call(ctx, site, "boom", nil, CallOptions{})
+				if r.StructuredContent.Reason.Code != ReasonBusy {
+					t.Fatalf("boom: %+v", r.StructuredContent)
+				}
+				rr, err := c.Read(ctx, site, "kb://shipping", "v4")
+				if err != nil || !rr.NotModified {
+					t.Fatalf("not modified: %+v %v", rr, err)
+				}
+				p, err := c.Changes(ctx, site, "", 1)
+				if err != nil || len(p.Changes) != 1 || p.Changes[0].Version != "v4" || !p.More {
+					t.Fatalf("changes: %+v %v", p, err)
+				}
+				tl, err := c.Tools(ctx, site)
+				if err != nil || len(tl.Tools) != 8 || !tl.Tools[0].OAMeta().Public {
+					t.Fatalf("tools: %+v %v", tl, err)
+				}
+				if true { // the fast path (§13) on both roads
+					fastPathTS(t, ctx, c, site, me, base)
+				}
+			})
+		}
 	}
 }
 
@@ -116,7 +120,12 @@ func fastPathTS(t *testing.T, ctx context.Context, c *Client, site *Site, me *Cl
 	c.mu.Lock()
 	tk := c.tickets[site.URL]
 	c.mu.Unlock()
-	if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
+	if c.signedRoad(site) {
+		// the standard road (decision 0257) has no ticket and no reference: the identity is a JWS each time
+		if tk != "" || refOf(r1.Meta[MetaIdentity]) != "" {
+			t.Fatalf("a ticket or reference on the standard road: %q %q", tk, refOf(r1.Meta[MetaIdentity]))
+		}
+	} else if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
 		t.Fatalf("no ticket or sealed reference from TypeScript: %q %q", tk, refOf(r1.Meta[MetaIdentity]))
 	}
 	k := NewKey()
@@ -179,72 +188,76 @@ func mustRaw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 
 // The Go client against the PHP business (conformance/php-server.php under PHP's built-in server), on the real wire.
 func TestInteropWithPHP(t *testing.T) {
-	for _, hybrid := range []bool{true, false} {
-		t.Run(map[bool]string{true: "hybrid", false: "classic business"}[hybrid], func(t *testing.T) {
-			agent, _ := oacrypto.NewIdentity(true)
-			l, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			addr := l.Addr().String()
-			l.Close()
-			cmd := exec.Command("php", "-S", addr, "../../conformance/php-server.php")
-			cmd.Env = append(os.Environ(), "OA_AGENT_ALG="+agent.Public().Alg, "OA_AGENT_PUB="+agent.Public().Encode(), "OA_HYBRID="+map[bool]string{true: "1", false: "0"}[hybrid], "OA_PHP_DIR="+t.TempDir())
-			if err := cmd.Start(); err != nil {
-				t.Skip("php not found:", err)
-			}
-			defer cmd.Process.Kill()
-			base := "http://" + addr
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			c := &Client{Identity: agent, AgentURL: "https://agent.example/.well-known/open-action.json", PQ: "preferred", Pins: &MemoryPins{}}
-			var site *Site
-			for i := 0; i < 50; i++ {
-				if site, err = c.Discover(ctx, base+WellKnown); err == nil {
-					break
+	for _, road := range []string{"sealed", ""} {
+		for _, hybrid := range []bool{true, false} {
+			t.Run(map[bool]string{true: "hybrid", false: "classic business"}[hybrid]+map[string]string{"sealed": " sealed", "": " signed"}[road], func(t *testing.T) {
+				agent, _ := oacrypto.NewIdentity(true)
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
 				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			if err != nil {
-				t.Fatalf("discover: %v", err)
-			}
-			if site.Doc.HybridKeys() != hybrid {
-				t.Fatalf("hybrid keys %v", site.Doc.HybridKeys())
-			}
-			r, err := c.Call(ctx, site, "products.search", map[string]string{"q": "Shahnameh"}, CallOptions{Plain: true})
-			if err != nil || !strings.Contains(string(r.StructuredContent.Data), "Shahnameh") {
-				t.Fatalf("plain: %+v %v", r, err)
-			}
-			r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 5}, CallOptions{Guest: "guest-1"})
-			if err != nil || r.StructuredContent.Reason.Code != ReasonLimited || !strings.Contains(string(r.StructuredContent.Data), "guest-1") {
-				t.Fatalf("sealed: %+v %v", r, err)
-			}
-			me := &Claims{Phone: "+989120000000", Via: "business"}
-			r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me})
-			if err != nil || !strings.Contains(string(r.StructuredContent.Data), "+989120000000") {
-				t.Fatalf("identity: %+v %v", r, err)
-			}
-			if r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{}); r.StructuredContent.Reason.Code != ReasonSignin {
-				t.Fatalf("needs signin: %+v", r.StructuredContent)
-			}
-			if r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{Identity: me}); !r.IsError || r.StructuredContent.Reason == nil || !strings.HasPrefix(r.StructuredContent.Reason.Text, "No orders yet.") || len(r.Content) != 0 {
-				t.Fatalf("refused: %+v", r)
-			}
-			if r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me}); r.ResultType != "input_required" {
-				t.Fatalf("input: %+v", r)
-			}
-			r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me, Inputs: map[string]json.RawMessage{"postcode": json.RawMessage(`{"action":"accept","content":{"postcode":"12345"}}`)}})
-			if r.StructuredContent == nil || r.StructuredContent.Status != StatusDone {
-				t.Fatalf("input answered: %+v", r)
-			}
-			if r, _ = c.Call(ctx, site, "boom", nil, CallOptions{}); r.StructuredContent.Reason.Code != ReasonBusy {
-				t.Fatalf("boom: %+v", r.StructuredContent)
-			}
-			if tl, err := c.Tools(ctx, site); err != nil || len(tl.Tools) != 7 {
-				t.Fatalf("tools: %+v %v", tl, err)
-			}
-			fastPathPHP(t, ctx, c, site, me, base)
-		})
+				addr := l.Addr().String()
+				l.Close()
+				cmd := exec.Command("php", "-S", addr, "../../conformance/php-server.php")
+				cmd.Env = append(os.Environ(), "OA_AGENT_ALG="+agent.Public().Alg, "OA_AGENT_PUB="+agent.Public().Encode(), "OA_HYBRID="+map[bool]string{true: "1", false: "0"}[hybrid], "OA_PHP_DIR="+t.TempDir())
+				if err := cmd.Start(); err != nil {
+					t.Skip("php not found:", err)
+				}
+				defer cmd.Process.Kill()
+				base := "http://" + addr
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				c := &Client{Identity: agent, AgentURL: "https://agent.example/.well-known/open-action.json", PQ: "preferred", Pins: &MemoryPins{}, Road: road}
+				var site *Site
+				for i := 0; i < 50; i++ {
+					if site, err = c.Discover(ctx, base+WellKnown); err == nil {
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				if err != nil {
+					t.Fatalf("discover: %v", err)
+				}
+				if site.Doc.HybridKeys() != hybrid {
+					t.Fatalf("hybrid keys %v", site.Doc.HybridKeys())
+				}
+				r, err := c.Call(ctx, site, "products.search", map[string]string{"q": "Shahnameh"}, CallOptions{Plain: true})
+				if err != nil || !strings.Contains(string(r.StructuredContent.Data), "Shahnameh") {
+					t.Fatalf("plain: %+v %v", r, err)
+				}
+				r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 5}, CallOptions{Guest: "guest-1"})
+				if err != nil || r.StructuredContent.Reason.Code != ReasonLimited || !strings.Contains(string(r.StructuredContent.Data), "guest-1") {
+					t.Fatalf("sealed: %+v %v", r, err)
+				}
+				me := &Claims{Phone: "+989120000000", Via: "business"}
+				r, err = c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me})
+				if err != nil || !strings.Contains(string(r.StructuredContent.Data), "+989120000000") {
+					t.Fatalf("identity: %+v %v", r, err)
+				}
+				if r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{}); r.StructuredContent.Reason.Code != ReasonSignin {
+					t.Fatalf("needs signin: %+v", r.StructuredContent)
+				}
+				if r, _ = c.Call(ctx, site, "orders.list", nil, CallOptions{Identity: me}); !r.IsError || r.StructuredContent.Reason == nil || !strings.HasPrefix(r.StructuredContent.Reason.Text, "No orders yet.") || len(r.Content) != 0 {
+					t.Fatalf("refused: %+v", r)
+				}
+				if r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me}); r.ResultType != "input_required" {
+					t.Fatalf("input: %+v", r)
+				}
+				r, _ = c.Call(ctx, site, "addresses.add", nil, CallOptions{Identity: me, Inputs: map[string]json.RawMessage{"postcode": json.RawMessage(`{"action":"accept","content":{"postcode":"12345"}}`)}})
+				if r.StructuredContent == nil || r.StructuredContent.Status != StatusDone {
+					t.Fatalf("input answered: %+v", r)
+				}
+				if r, _ = c.Call(ctx, site, "boom", nil, CallOptions{}); r.StructuredContent.Reason.Code != ReasonBusy {
+					t.Fatalf("boom: %+v", r.StructuredContent)
+				}
+				if tl, err := c.Tools(ctx, site); err != nil || len(tl.Tools) != 7 {
+					t.Fatalf("tools: %+v %v", tl, err)
+				}
+				if true { // the fast path (§13) on both roads
+					fastPathPHP(t, ctx, c, site, me, base)
+				}
+			})
+		}
 	}
 }
 
@@ -260,7 +273,7 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 	// is the same person, verified once; a reference this business never gave is -32013, never a sign-out
 	fresh := &Claims{Phone: "+989120000077", Via: "business"}
 	r1, err := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: fresh})
-	if err != nil || refOf(r1.Meta[MetaIdentity]) == "" {
+	if err != nil || (!c.signedRoad(site) && refOf(r1.Meta[MetaIdentity]) == "") {
 		t.Fatalf("no identity reference from PHP: %v %+v", err, r1)
 	}
 	r2, err := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: fresh})
@@ -275,7 +288,11 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 	c.mu.Lock()
 	tk := c.tickets[site.URL]
 	c.mu.Unlock()
-	if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
+	if c.signedRoad(site) {
+		if tk != "" || refOf(r1.Meta[MetaIdentity]) != "" {
+			t.Fatalf("a ticket or reference on the standard road: %q", tk)
+		}
+	} else if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
 		t.Fatalf("no ticket or sealed reference from PHP: %q %q", tk, refOf(r1.Meta[MetaIdentity]))
 	}
 	k := NewKey()

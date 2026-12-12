@@ -41,7 +41,7 @@ const capPort = 8541
 // serveOne runs one protocol's store, for the capacity test.
 func serveOne(args []string) {
 	fs := flag.NewFlagSet("serve-one", flag.ExitOnError)
-	proto := fs.String("proto", "dcp", "ucp, ucp-signed, acp, mcp, dcp (tickets, reads unremembered) or dcp-kept (sessions kept, every nonce remembered)")
+	proto := fs.String("proto", "dcp", "ucp, ucp-signed, acp, mcp, dcp (the standard road: RFC 9421 over TLS, decision 0257), dcp-sealed (the sealed session with tickets) or dcp-kept (sessions kept, every nonce remembered)")
 	dir := fs.String("dir", ".", "the certificate's folder")
 	_ = fs.Parse(args)
 	st := NewStore(1000)
@@ -61,7 +61,7 @@ func serveOne(args []string) {
 		h = &acpServer{st: st, origin: origin, token: acpBearer, idem: map[string]idemEntry{}}
 	case "mcp":
 		h = newMCP(st)
-	case "dcp", "dcp-kept":
+	case "dcp", "dcp-kept", "dcp-sealed":
 		d := newDCP(st, origin, "https://127.0.0.1:9441", "")
 		if *proto == "dcp-kept" {
 			d.business.GuardReads = true // the rule before 2026-12-12: every nonce remembered; the session is kept below (no OA-Tickets)
@@ -117,7 +117,7 @@ func capacity(args []string) {
 	conc := fs.Int("conc", 100, "requests in flight at every moment")
 	secs := fs.Int("secs", 10, "seconds measured per cell")
 	coresList := fs.String("cores", "0;0-3", "the store's cores, one run per entry (taskset lists, ';' between)")
-	protos := fs.String("protos", "dcp,dcp-kept,ucp,ucp-signed,acp,mcp", "protocols")
+	protos := fs.String("protos", "dcp,dcp-sealed,dcp-kept,ucp,ucp-signed,acp,mcp", "protocols")
 	_ = fs.Parse(args)
 	if _, err := makeCert(*dir, []string{"127.0.0.1"}); err != nil {
 		log.Fatal(err)
@@ -266,13 +266,16 @@ func capClient(proto, dir string, conc int, op string) (func() error, bool) {
 				return call("create_checkout", map[string]any{"items": []any{map[string]any{"id": pickA, "quantity": 1}, map[string]any{"id": pickB, "quantity": 2}}})
 			}, true
 		}
-	case "dcp", "dcp-kept":
+	case "dcp", "dcp-kept", "dcp-sealed":
 		agentID, _ := oacrypto.IdentityFromSeed(seed("dcp-agent-sign", 64))
 		var rt http.RoundTripper = tr
 		if proto == "dcp-kept" {
 			rt = noTickets{tr} // the agent does not ask for a ticket: the store keeps its session, as before
 		}
 		c := &oa.Client{Identity: agentID, AgentURL: "https://127.0.0.1:9441" + oa.WellKnown, PQ: "required", Pins: &oa.MemoryPins{}, HTTP: &http.Client{Transport: rt, Timeout: 30 * time.Second}}
+		if proto != "dcp" {
+			c.Road = "sealed" // the sealed session, as DCP was before decision 0257
+		}
 		ctx := context.Background()
 		s, err := c.Discover(ctx, base+oa.WellKnown)
 		if err != nil {

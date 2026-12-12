@@ -53,6 +53,8 @@ type Notifier struct {
 	// Session gives the open session with the agent at a notices URL, when there is one: the notice then goes
 	// sealed (about 150 bytes) instead of signed (about 4.5 KB with ML-DSA-65).
 	Session func(noticesURL string) *oacrypto.Session
+	// Signed sends notices on the standard road: RFC 9421 signed by this business (decision 0257)
+	Signed bool
 
 	mu      sync.Mutex
 	pending map[string]*Notice // by the agent's notices URL
@@ -103,6 +105,16 @@ func (n *Notifier) Flush(ctx context.Context) int {
 }
 
 func (n *Notifier) request(ctx context.Context, to string, notice Notice) (*http.Request, error) {
+	if n.Signed {
+		// the standard road (decision 0257): the notice signed with RFC 9421 as this business, over TLS
+		body, _ := json.Marshal(notice)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, to, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, SignRequest(req, n.Identity, n.Site)
+	}
 	if n.Session != nil {
 		if sess := n.Session(to); sess != nil {
 			body, _ := json.Marshal(notice)
@@ -144,7 +156,21 @@ func (c *Client) ReceiveNotice(r *http.Request, guard oacrypto.ReplayGuard) (*No
 		return nil, nil, ErrNotice
 	}
 	var n Notice
-	if r.Header.Get("Content-Type") == SealedType {
+	if r.Header.Get("Signature-Input") != "" {
+		signer, sigID, err := VerifyRequest(r.Context(), r, body, "", func(_ context.Context, site, _ string) (oacrypto.PublicIdentity, error) {
+			key, ok := c.pin(site)
+			if !ok {
+				return oacrypto.PublicIdentity{}, ErrNotice
+			}
+			return key, nil
+		}, c.now())
+		if err != nil || json.Unmarshal(body, &n) != nil || n.Site != signer {
+			return nil, nil, ErrNotice
+		}
+		if guard != nil && guard.Seen(signer, sigID, SigWindow) {
+			return nil, nil, ErrNotice
+		}
+	} else if r.Header.Get("Content-Type") == SealedType {
 		sid := r.Header.Get("OA-Session")
 		c.mu.Lock()
 		var sess *oacrypto.Session

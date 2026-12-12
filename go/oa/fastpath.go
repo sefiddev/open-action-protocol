@@ -218,7 +218,10 @@ func idempotencyKey(meta map[string]json.RawMessage) string {
 // Receipt is the business's proof of a confirmed action: its signature over who asked, what, and the answer.
 type Receipt struct {
 	Time int64  `json:"time"`
-	Sig  string `json:"sig"`
+	Sig  string `json:"sig,omitempty"`
+	// JWS is the same receipt on the standard road (decision 0257): a compact JWS of type TypReceipt over the canonical
+	// bytes Sig signs
+	JWS string `json:"jws,omitempty"`
 }
 
 func receiptBytes(agent, business, tool string, args json.RawMessage, e *Envelope, t int64) ([]byte, error) {
@@ -249,6 +252,13 @@ func VerifyReceipt(business oacrypto.PublicIdentity, businessHost, agentURL, too
 	body, err := receiptBytes(agentURL, businessHost, tool, raw(args), res.StructuredContent, r.Time)
 	if err != nil {
 		return nil, err
+	}
+	if r.JWS != "" {
+		payload, err := VerifyJWS(r.JWS, business.Ed25519(), TypReceipt)
+		if err != nil || string(payload) != string(body) {
+			return nil, errors.New("dcp: receipt refused")
+		}
+		return &r, nil
 	}
 	if err := business.Verify(PurposeReceipt, body, r.Sig); err != nil {
 		return nil, err
@@ -619,7 +629,7 @@ func (s *Server) hello(ctx context.Context, req Request) *Response {
 		case !s.earlyAllowed(plain):
 			resp = rpcErr(nil, CodeEarlyRefused, "only a read or a keyed call may ride the hello; send it in the session")
 		default:
-			resp = s.handle(ctx, plain, sess, h.Agent, "")
+			resp = s.handle(ctx, plain, sess != nil, h.Agent, "")
 		}
 		rb, _ := json.Marshal(resp)
 		m, err := sess.Seal("POST", path, rb, s.now())

@@ -30,3 +30,26 @@ func FuzzServe(f *testing.F) {
 		}
 	})
 }
+
+// FuzzSigned feeds the standard road (decision 0257) any body and any signature headers.
+func FuzzSigned(f *testing.F) {
+	f.Add([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), `sig1=("@method" "@authority" "@path" "content-digest" "signature-agent");created=1;expires=2;keyid="k";tag="dcp"`, `sig1=:AAAA:`, `sha-256=:AAAA:`, `"https://agent.example/.well-known/open-action.json"`)
+	f.Add([]byte{0xff}, `sig1=(`, `x`, ``, `"http://evil"`)
+	w := newWorld(f, true, false, "preferred")
+	f.Fuzz(func(t *testing.T, body []byte, input, sig, digest, agent string) {
+		q := httptest.NewRequest(http.MethodPost, "/oa", bytes.NewReader(body))
+		q.Header.Set("Content-Type", "application/json")
+		q.Header.Set("Signature-Input", input)
+		q.Header.Set("Signature", sig)
+		q.Header.Set("Content-Digest", digest)
+		q.Header.Set(HeaderSignatureAgent, agent)
+		rec := httptest.NewRecorder()
+		w.srv.ServeHTTP(rec, q)
+		if rec.Code >= 500 {
+			t.Fatalf("status %d", rec.Code)
+		}
+		if rec.Code == 200 {
+			t.Fatalf("a made-up signature was taken: %q %q", input, sig)
+		}
+	})
+}

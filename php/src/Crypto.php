@@ -228,6 +228,18 @@ final class Identity
         return new PublicIdentity(Crypto::SIGN_HYBRID, $ed, $this->ml()['verificationKey']->bytes());
     }
 
+    /** The Ed25519 public half, without making the ML-DSA key (decision 0257: the standard road signs with Ed25519). */
+    public function ed25519Public()
+    {
+        return sodium_crypto_sign_publickey($this->ed);
+    }
+
+    /** Signs bytes with the Ed25519 half, as RFC 9421 and JWS ask (no DCP purpose prefix). */
+    public function ed25519Sign($bytes)
+    {
+        return sodium_crypto_sign_detached($bytes, sodium_crypto_sign_secretkey($this->ed));
+    }
+
     public function sign($purpose, $payload)
     {
         $msg = Crypto::signedMessage($purpose, $payload);
@@ -272,6 +284,12 @@ final class PublicIdentity
     public function encode()
     {
         return Crypto::b64($this->ed . ($this->ml === null ? '' : $this->ml));
+    }
+
+    /** The Ed25519 half (decision 0257). */
+    public function ed25519()
+    {
+        return $this->ed;
     }
 
     /** A hybrid key accepts only a hybrid signature with both halves valid (spec §4.4). */

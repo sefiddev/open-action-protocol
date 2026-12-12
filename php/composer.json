@@ -20,7 +20,8 @@
       "src/Canon.php",
       "src/Crypto.php",
       "src/Server.php",
-      "src/Client.php"
+      "src/Client.php",
+      "src/Sig.php"
     ]
   }
 }
