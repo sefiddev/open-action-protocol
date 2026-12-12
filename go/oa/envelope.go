@@ -28,6 +28,7 @@ const (
 // Standard reason codes (spec §6.2); the list only grows.
 const (
 	ReasonSignin      = "signin"
+	ReasonScope       = "scope" // the person has not allowed this kind of step for this agent (§9.4)
 	ReasonConfirm     = "confirm"
 	ReasonChoice      = "choice"
 	ReasonLimited     = "limited"
@@ -61,6 +62,14 @@ type ToolMeta struct {
 	Read    bool   `json:"read,omitempty"` // only reads; its result may be cached
 	Out     string `json:"out,omitempty"`
 	Lang    string `json:"lang,omitempty"`
+	// Key is "required" for a tool that places an order, makes a payment link or changes an address: it is called
+	// only with an idempotency key (§13.2)
+	Key string `json:"key,omitempty"`
+	// Scope is what the person must have allowed the agent for this tool (§9.4): "orders.read", "cart", "addresses",
+	// "checkout", or the business's own; identity claims without a scope list allow everything (v1)
+	Scope string `json:"scope,omitempty"`
+	// MaxAge asks for a sign-in younger than this many seconds for a step worth more (§9.4); 0 for any
+	MaxAge int `json:"maxAge,omitempty"`
 }
 
 // Reason says why a result is not plainly done, in the business's own words.
@@ -70,6 +79,11 @@ type Reason struct {
 	Lang       string `json:"lang,omitempty"`
 	Field      string `json:"field,omitempty"`
 	RetryAfter int    `json:"retryAfter,omitempty"`
+	// Continue is a page of the business where the person can finish what the agent could not (§6.1), https
+	Continue string `json:"continue,omitempty"`
+	// Severity says whose move it is (§6.1): "recoverable" (the agent's), "requires_buyer_input",
+	// "requires_buyer_review" (the person's), or "unrecoverable" (this try is over)
+	Severity string `json:"severity,omitempty"`
 }
 
 // Cache is the cache policy of a result or a resource.

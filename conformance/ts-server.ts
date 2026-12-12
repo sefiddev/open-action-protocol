@@ -16,7 +16,7 @@ const http = Bun.serve({
 });
 port = http.port!;
 srv = new OpenActionServer({
-  name: "TS shop",
+  name: "TS shop", interventions: ["signin_code", "form", "quote", "continue"],
   endpoint: `http://127.0.0.1:${port}/oa`,
   host: `127.0.0.1:${port}`,
   identity: Identity.generate(hybrid),
@@ -37,7 +37,16 @@ srv = new OpenActionServer({
     { name: "orders.list", meta: { signin: "yes" }, handle: () => answer(refused("refused", "No orders yet.")) },
     { name: "boom", meta: {}, handle: () => { throw new Error("db down"); } },
     // DCP 1.0's fast path (§13): a confirmed action (a receipt), and a call that asks the listening agent back (listen)
-    { name: "checkout.start", meta: { signin: "yes", confirm: "yes" }, handle: (c) => answer(done("order@1", { id: "o-" + String(c.args.addressId), status: "pending", links: [{ url: "https://shop.example/pay", label: "Pay", kind: "pay" }] })) },
+    // §9.3: the signed quote, and an order that is placed only while the quote's terms hold
+    { name: "checkout.quote", meta: { signin: "yes", read: true, key: "required" }, handle: async (c) => answer(done("quote@1", await srv.sealQuote({ id: "q-" + String(c.args.addressId), currency: "IRR", lines: [{ productId: "1", title: "Shahnameh", quantity: 1, price: 900, total: 900 }], totals: [{ type: "subtotal", amount: 900 }, { type: "delivery", amount: 100 }, { type: "total", amount: 1000 }] }))) },
+    {
+      name: "checkout.start",
+      meta: { signin: "yes", confirm: "yes", key: "required", scope: "checkout" },
+      handle: async (c) => {
+        if (c.args.quote !== undefined && !(await srv.openQuote(c.args.quote))) return answer(refused("totals_changed", "The price changed; here are the new terms."));
+        return answer(done("order@1", { id: "o-" + String(c.args.addressId), status: "pending", links: [{ url: "https://shop.example/pay", label: "Pay", kind: "pay" }] }));
+      },
+    },
     {
       name: "ping.me",
       meta: {},

@@ -1,0 +1,2 @@
+{"options": [{"id": "flat_rate:1", "method": "shipping", "title": "Post", "totals": [{"type": "delivery", "amount": 5000000}]},
+             {"id": "local_pickup:2", "method": "pickup", "title": "Pick up at the shop", "totals": [{"type": "delivery", "amount": 0}]}], "currency": "IRT"}

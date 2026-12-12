@@ -50,8 +50,8 @@ func TestIdentityByReference(t *testing.T) {
 	if len(w.srv.ids.held) != 0 {
 		t.Fatal("a business with tickets keeps no identity")
 	}
-	// a restart forgets nothing: another instance with the same identity opens the reference
-	w.srv.tickets = &oacrypto.Tickets{Seed: w.srv.Identity.Seed()}
+	// a restart forgets nothing: another instance with the same key store opens the reference
+	w.srv.tickets = &oacrypto.Tickets{Keys: w.srv.tickets.Keys}
 	call()
 	if refOf(seen[len(seen)-1]) == "" {
 		t.Fatal("after a restart the reference must still serve")

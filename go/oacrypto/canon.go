@@ -14,6 +14,9 @@ import (
 // insignificant whitespace, numbers in their shortest round-trip form, strings with only the escapes JCS requires.
 // Both sides sign and verify these exact bytes.
 func Canonical(raw []byte) ([]byte, error) {
+	if err := CheckJSON(raw); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var v any

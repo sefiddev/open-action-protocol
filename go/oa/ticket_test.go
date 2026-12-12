@@ -67,15 +67,17 @@ func (t *tap) resend(t2 *testing.T) int {
 	return -1
 }
 
-// §4.8: a business that keeps no session and no identity. Four instances of it behind a round-robin balancer, with
-// nothing shared but the identity they were given, answer every call of one agent: reads, writes, a signed-in person.
+// §4.8: a business that keeps no session and no identity. Four instances of it behind a round-robin balancer, sharing
+// nothing per agent (only the hour's ticket key, one record an hour), answer every call of one agent: reads, writes,
+// a signed-in person.
 func TestTicketsFourInstancesNoSharedState(t *testing.T) {
 	w := newWorld(t, true, true, "preferred")
 	ctx := context.Background()
 	var instances []*Server
+	keys := &countingKeys{inner: &oacrypto.MemoryTicketKeys{}}
 	for i := 0; i < 4; i++ {
 		s := &Server{Doc: w.srv.Doc, Host: w.srv.Host, Identity: w.srv.Identity, KEMs: w.srv.KEMs, SignKID: w.srv.SignKID,
-			Agents: w.srv.Agents, Replay: &oacrypto.MemoryGuard{}, Tools: w.srv.Tools} // no Sessions at all
+			Agents: w.srv.Agents, Replay: &oacrypto.MemoryGuard{}, Tools: w.srv.Tools, TicketKeys: keys} // no Sessions at all
 		instances = append(instances, s)
 	}
 	var next atomic.Int64
@@ -115,6 +117,10 @@ func TestTicketsFourInstancesNoSharedState(t *testing.T) {
 	}
 	if tp.sawTickets.Load() < 24 {
 		t.Fatalf("the client sent its ticket %d times, want every sealed call", tp.sawTickets.Load())
+	}
+	// the shared store is read once an hour per instance, not once a request
+	if n := keys.reads.Load(); n > 8 {
+		t.Fatalf("the hour's key was read %d times for 25 calls on 4 instances, want at most 8", n)
 	}
 
 	// §4.5: a replayed read is answered (it changes nothing), a replayed write is refused
@@ -174,7 +180,7 @@ func TestTicketTamperedAndOlderClient(t *testing.T) {
 	if _, _, err := w.srv.tickets.OpenTicket(tk[:len(tk)-3]+"AAA", time.Now()); err == nil {
 		t.Fatal("a changed ticket must not open")
 	}
-	other := &oacrypto.Tickets{Seed: make([]byte, 32)}
+	other := &oacrypto.Tickets{Keys: &oacrypto.MemoryTicketKeys{}}
 	if _, _, err := other.OpenTicket(tk, time.Now()); err == nil {
 		t.Fatal("another business's key must not open this ticket")
 	}
@@ -190,4 +196,15 @@ func TestTicketTamperedAndOlderClient(t *testing.T) {
 	if len(old.sess.m) != 1 || otp.sawTickets.Load() != 0 {
 		t.Fatalf("an older client: %d sessions kept, %d tickets sent", len(old.sess.m), otp.sawTickets.Load())
 	}
+}
+
+// countingKeys counts the reads of a shared ticket key store.
+type countingKeys struct {
+	inner oacrypto.TicketKeys
+	reads atomic.Int64
+}
+
+func (c *countingKeys) Get(hour int64, create bool) ([]byte, error) {
+	c.reads.Add(1)
+	return c.inner.Get(hour, create)
 }

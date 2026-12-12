@@ -88,6 +88,40 @@ DCP is two-way. Every party publishes one signed document with its keys, and an 
 - **Sessions are per direction:** each side opens its own session toward the other. A session is never reused the other way, so neither side's keys ever seal for the other.
 - **Notices (§8.2)** stay the light way to say «something changed». A tool on the other side's endpoint is the way to say what changed, with data.
 
+### 3.2 Fetching someone else's URL
+
+A party fetches documents by URLs other parties choose: a business fetches the `agent` document a handshake names, an agent fetches a business's discovery document. Every such fetch MUST:
+
+- use `https` (plain `http` only to a host that is literally `localhost`, `127.0.0.1` or `::1`, for local development), with no user or password in the URL;
+- **never follow a redirect** (a `304` to a conditional request is not one);
+- **never reach a special-use address** (RFC 6890: loopback, private, link-local including the cloud metadata address `169.254.169.254`, carrier-grade NAT, multicast, unspecified), checked on the resolved address, ideally on the connection itself, so that a name which resolves to a safe address once and to `127.0.0.1` the next time (DNS rebinding) is still refused;
+- have a connect and a response timeout, and read at most 256 KiB (a document with post-quantum keys is about 9 kB);
+- keep a fetched document at least 60 seconds whatever its `Cache-Control` says, and fetch it again before that only once per minute per origin, when a signature names a key it does not have.
+
+A business that serves many agents SHOULD keep the cost of strangers fixed (§4.9). The SDKs do this in their own fetchers (Go `SafeHTTPClient`, TypeScript `safeFetch`); an application that fetches documents itself follows the same rules. (UCP writes the same rules for every URL fetched during identity resolution.)
+
+### 3.3 Changing a key: rotation and revocation
+
+A party pins the other's first `sign` key on first contact (§3, trust). To change its key without asking every pinned party's owner to confirm:
+
+1. **Publish the new key with the old one's word for it.** The document's first `sign` key is the new key, `sig` is made by it, and a `rotation` member carries the old key vouching for the new one: `{"fromAlg", "from": <old public key>, "sig": <old key's signature, purpose "rotation", over the canonical JSON of {"from", "fromAlg", "to", "toAlg", "issued"}>}`. A party that pinned the old key checks the document with its own new key, checks `rotation.sig` with the pinned key, and moves its pin to the new key. A party meeting the document for the first time just pins the new key.
+2. **Keep the rotation published for at least 7 days,** so every party that reads the document hourly or daily sees it. A key still listed and vouched for keeps working; one that is gone stops.
+3. **Then retire the old key.** After the grace period the document has no `rotation`; a party that was pinned to the old key and never saw the rotation gets "key changed", and its owner confirms the new key in its panel (§3, trust).
+4. **Rotate every 90 days or so,** and at once when a key may have leaked.
+
+**A leaked key.** Rotate at once: a party that moves its pin to the new key refuses everything the old key signs from then on, so the leaked key stops working at the next document read (within an hour for the SDKs). Someone holding the leaked key could vouch for a key of their own, but only on a document served from the party's own host over HTTPS, which the key alone does not give them; a party that suspects both its key and its host are taken over tells the parties it deals with to unpin it, and their owners confirm the new key by hand.
+
+(Until 2026-12-12 a changed key had to be signed by the pinned key, so a party could never retire its old key without every owner confirming. The old rule is still accepted.)
+
+
+### 3.4 What each side can do: interventions
+
+Some steps need the agent to do something with the person besides calling a tool: relay a one-time code, show a list to choose from, show a quote and ask yes, show a notice exactly as given, open a page. A business must never send a step the agent cannot carry out (ACP's interventions, UCP's capability intersection), and it needs no extra round trip to know:
+
+- **An agent's signed document** lists `interventions`: the steps it can carry out. Well known: `signin_code` (a code the person types goes from a field to `signin.verify`, never through a model, §14), `form` (lists from `addresses.form`), `quote` (shows a signed quote's lines and totals and asks yes, §9.3), `disclosure` (shows a `presentation: disclosure` message every time, next to what it names), `continue` (hands the person to a business page), `payment_page` (opens the business's payment link). A business's own names are reverse-DNS.
+- **A business's signed document** lists the `interventions` it may ask for, so an agent knows before the first call what a business will need.
+- The business reads the agent's list from the document it already pinned at first contact (no new bytes on any call). **When a step needs an intervention the agent did not list, the business answers `needs` or `refused` with `reason.continue`**, its own page, instead of the step.
+- Both lists are signed with the rest of their documents; an absent list means v1 behaviour (a business assumes `continue` only).
 
 ## 4. Security: post-quantum first, never stuck
 
@@ -159,12 +193,21 @@ Sealing gives post-quantum confidentiality and integrity end to end, whatever TL
 
 UTF-8, object keys sorted by code point, no insignificant whitespace, numbers as the shortest round-trip form (RFC 8785, JCS).
 
+**JSON two parsers could read differently is refused** (I-JSON, RFC 7493), at every message's entry and before any canonicalisation, with JSON-RPC error `-32700`:
+
+- a key twice in one object (also when one copy is escaped: `"a"` and `"\u0061"`): Go, PHP and JavaScript keep the last copy, another parser may keep the first, and a signature over one would then mean the other;
+- an integer whose double does not print back as the same digits (`9007199254740993` is `9007199254740992` to JavaScript, and to the canonical bytes, but stays itself to a Go or PHP program that kept it as an integer). A large integer a double holds exactly passes (`123456789012345680000`). Money is therefore always an integer in minor units well inside ±(2^53 − 1) (§9.2);
+- an unpaired UTF-16 surrogate escape (`"\ud800"`), which one parser keeps and another replaces;
+- bytes that are not UTF-8.
+
+The cases are in `conformance/json-vectors.json`, which the three SDKs run as they are. The check is one pass over the bytes with no decoding (under a microsecond for a typical request in Go).
+
 ### 4.7 Customer identity
 
 When an agent acts for a signed-in person, it adds to the request's `_meta`:
 
 ```json
-"io.github.sefiddev/open-action-identity": {"sub": "<the business's own id or the contact the business verified>", "phone": "…", "email": "…", "iat": 0, "exp": 0, "aud": "<business host>", "sig": "<agent identity sig, purpose identity>"}
+{"io.github.sefiddev/open-action-identity": {"sub": "<the business's own id or the contact the business verified>", "phone": "…", "email": "…", "iat": 0, "exp": 0, "aud": "<business host>", "sig": "<agent identity sig, purpose identity>"}}
 ```
 
 - **Lifetime:** at most 300 s.
@@ -186,12 +229,23 @@ A signed identity carries a hybrid signature of about 4.4 kB, and in the Open Ac
 A business that serves many agents from many instances should not need a shared session store, nor a lookup and a write per request. With tickets it keeps no state per agent at all; TLS 1.3 resumption does the same (RFC 8446 §4.6.1).
 
 - **The agent asks** by sending `OA-Tickets: 1` on its handshake request (`oa/session.open` or `dcp/hello`). A header, not a signed field: a business that does not know it ignores it and keeps the session as before.
-- **The business answers** with an `OA-Ticket` header on the handshake's response: the session's id, its two keys, its agent and its expiry, sealed with AES-256-GCM under a key it derives for each UTC day from its own identity seed (`HKDF-SHA256(seed, salt "dcp1 ticket", info "day:<n>")`). It then keeps nothing for this session. The ticket's form is the business's own; the SDKs use `t1.<day>.<base64url(nonce ‖ ciphertext ‖ tag)>`, with `"dcp1 t1\n<day>"` as associated data.
-- **The agent sends** `OA-Ticket` with every sealed request of that session. Any instance that holds the business's identity opens it (today's key or yesterday's; a session lives at most a day), checks that its session id is the request's `OA-Session` and that it has not expired, and has the session. Opening a ticket costs about a microsecond; a shared store costs a network round trip.
-- **A ticket that does not open** (another business's, changed, for another session, expired, older than yesterday's key) is `-32011`; the agent opens a new session, as it does when a business forgot one.
+- **The business answers** with an `OA-Ticket` header on the handshake's response: the session's id, its two keys, its agent and its expiry, sealed with AES-256-GCM under its **ticket key for the hour**. It then keeps nothing for this session. The ticket's form is the business's own; the SDKs use `t2.<hour>.<base64url(nonce ‖ ciphertext ‖ tag)>` (`<hour>` counted from 1970-01-01 UTC), with `"dcp1 t2\n<hour>"` as associated data.
+- **Ticket keys MUST be random and MUST be erased.** A business makes one random 256-bit key per hour, shares it with its instances (one small record an hour, never one per agent: a Redis key with `SET NX`, a database row, a WordPress option made with `add_option`), and erases it after 48 hours. A ticket key MUST NOT be derived from a long-lived secret such as the identity seed: once a key is erased, nothing the business still holds may open that hour's tickets, so traffic recorded today stays closed even if every key the business has leaks a year from now. This is the forward secrecy of §13.1 kept for the whole session; TLS deployments rotate their ticket keys for the same reason (RFC 8446 §8.1, RFC 5077 §5.5). (Until 2026-12-12 the SDKs derived a day key from the identity seed, `t1.`: those tickets are no longer opened, and their agents simply shake hands again once.)
+- **The agent sends** `OA-Ticket` with every sealed request of that session. Any instance that shares the key store opens it (a key from the last 25 hours; a session lives at most a day), checks that its session id is the request's `OA-Session` and that it has not expired, and has the session. An instance keeps the keys of the hours it used, so it reads the store once an hour, not once a request; opening a ticket costs about a microsecond.
+- **A ticket that does not open** (another business's, changed, for another session, expired, its hour's key erased or never made, an hour in the future) is `-32011`; the agent opens a new session, as it does when a business forgot one. Opening never makes a key.
 - **A business that seals notices to its agents down their own sessions** (§3.1) keeps the session too.
-- **Identity by reference (§4.7.1) needs no store either:** the reference a business gives can be the verified identity itself (its claims without the signature), sealed the same way under the same day key and bound to the presenting agent (`r1.<day>.…`); the business opens it instead of looking it up, and it opens only for that agent and only until the identity's `exp`.
+- **Identity by reference (§4.7.1) needs no store either:** the reference a business gives can be the verified identity itself (its claims without the signature), sealed the same way under the same hour key and bound to the presenting agent (`r2.<hour>.…`); the business opens it instead of looking it up, and it opens only for that agent and only until the identity's `exp`.
 - **What stays:** the record of writes' nonces (§4.5), a hello's own nonce, and idempotent answers (§13.2): a few percent of a store's requests.
+
+### 4.9 A fixed cost for strangers
+
+A handshake costs the business a post-quantum signature check and a decapsulation; on a small PHP host that is several milliseconds, so a flood of made-up handshakes is the cheapest way to hurt a small shop. A business therefore:
+
+- checks the cheap things first, in this order: the request's size and shape, its key id, its clock (§4.3), the agent named (is it one this business deals with: a pinned agent, a list, a known platform), and only then the signature and the KEM;
+- **limits handshakes per agent and in all, per minute** (the SDKs default to 60 and 600; the WordPress plugin to 30 and 120), counted before any cryptography; past the limit the answer is JSON-RPC error `-32017` with `data.retryAfter` in seconds, sent at once. With tickets (§4.8) a healthy agent shakes hands with a business about once a day, so a limit is never felt by one;
+- keeps any cache of agent documents bounded (a fixed-size cache, one fetch per minute per origin, §3.2), so that the cost of strangers stays the same however many arrive.
+
+(UCP asks businesses to keep "a fixed discovery footprint" for unknown platforms; ACP rate-limits its discovery document. The same idea, applied to the expensive step DCP has: the handshake.)
 
 ## 5. Tools: the DCP meta
 
@@ -215,6 +269,7 @@ Every tool in `tools/list` MAY carry `_meta["io.github.sefiddev/open-action"]`:
 - **`public`:** callable with no session, as plain MCP.
 - **`read`:** the tool only reads; only such results may be cached (§7.3).
 - **`out`:** the shared type of `data`, when there is one.
+- **`key`:** `"required"` for a tool that places an order, makes a payment link or changes money or an address: it is called only with an idempotency key (§13.2).
 
 ## 6. The result envelope
 
@@ -237,6 +292,8 @@ A tool's `structuredContent`:
   - `done`: what was asked was done or read;
   - `needs`: something comes first (`reason.code` `signin`, `confirm` or `choice`), nothing was done;
   - `refused`: it will not be done as asked; `reason` says why in plain words.
+- **`reason.continue`** (2026-12-12, from UCP and ACP): an https page of the business where the person can finish what the agent could not, on any `needs` or `refused`. Every dead end gets a door: the agent offers it instead of a dead stop.
+- **`reason.severity`**: whose move it is. `recoverable`: the agent's (fix an argument, retry, choose another delivery); `requires_buyer_input` and `requires_buyer_review`: the person's (a choice, or new terms to say yes to); `unrecoverable`: this try is over. An agent MUST NOT fix by itself what is the person's to decide.
 - **The agent never reports `needs` or `refused` as done.**
 - **The text:** `isError` is true only for `refused`. The text content repeats `reason.text`, for plain MCP clients.
 - **No text copy when sealed:** a DCP 1.0 business answers a sealed `tools/call` with `"content": []`. Only a DCP client can read a sealed answer, and it reads `structuredContent`; the copy MCP asks for plain clients (the reason, then the data as JSON) doubled every read's bytes. A plain answer keeps it.
@@ -254,6 +311,13 @@ A tool's `structuredContent`:
 | `busy` | try again after `reason.retryAfter` seconds |
 | `conflict` | the data changed meanwhile; read again |
 | `refused` | the business's own rule; `reason.text` says it |
+| `scope` | the person did not allow this kind of step for this agent (§9.4); `data.scope` names it |
+| `totals_changed` | (commerce) the terms changed; `data` has the new ones; the person says yes again |
+| `quote_used` | (commerce) a quote places one order only |
+| `address_undeliverable` | (commerce) the business does not deliver there |
+| `payment_failed` | (commerce) the payment did not go through; nothing was charged twice |
+| `not_trusted` | the business does not take calls from this agent (unknown, unpinned or cut off) |
+| `idempotency_conflict` | the same idempotency key came with other arguments (§13.2) |
 
 ### 6.3 Missing input
 
@@ -351,8 +415,8 @@ A business that sells declares this profile and offers any of these tools with t
 | `cart.merge` | `guest` | `cart@1` | signin yes |
 | `addresses.form` | `country`? | `address-form@1` | public, read |
 | `addresses.list` | — | `address-list@1` | signin yes |
-| `addresses.add` | `city`, `line`, `postcode`, `region`?, `country`?, `recipient`?, `phone`? | `address-list@1` | signin yes, confirm none |
-| `checkout.start` | `addressId`, `coupon`?, `options`? | `order@1` with a `pay` link | signin yes, **confirm yes** |
+| `addresses.add` | `city`, `line`, `postcode`, `region`?, `country`?, `recipient`?, `phone`? | `address-list@1` | signin yes, confirm none, `key` required |
+| `checkout.start` | `addressId`, `coupon`?, `options`?; `quote`?, `consent`?, `attribution`? (§9.3) | `order@1` with a `pay` link | signin yes, **confirm yes**, `key` required |
 | `orders.list` | `limit`? | `order-list@1` | signin yes |
 | `orders.get` | `id` | `order@1` | signin yes |
 | `signin.start` | `phone` or `email` | `{"digits"}` | — |
@@ -390,6 +454,94 @@ notice@1       {"text", "until"?}
 - **`cart@1.rev`** is the cart's version: many writers (the site, devices, agents) write with compare-and-set on it.
 - **`address-form@1`:** `key` is an `address@1` key (`region`, `city`, `line`, `postcode`, `recipient`, `phone`) or the business's own. A field with `choose` takes a place: the first choose field from `places`, the next from the chosen place's `places`; a choose field with no list left is typed. `pattern` is the whole value (a regular expression in the subset RE2 and ECMAScript share), checked after Persian and Arabic digits are read as 0 to 9; `label` and `hint` are in the business's language.
 
+### 9.3 The 2026-12-12 additions: what UCP and ACP do well, for every DCP shop
+
+Every field and tool below is optional and adds to version 1 (§11): an agent that does not know them ignores them, and a business that does not offer them answers as before. A business that offers a tool lists it in `tools/list` as usual. The reasons are in `docs/research/2026-12-12-ucp-acp-full-read.md`.
+
+**New tools**
+
+| Tool | Arguments | Result `type` | Meta |
+|---|---|---|---|
+| `products.get` | `ids`: up to 20 (besides `id` or `url`) | `product-list@1` with `notFound`: the ids that resolved to nothing | public, read |
+| `products.related` | `id`, `relation`: `substitute` (out of stock, what instead), `goes_well_with`, `similar`; `limit`? | `product-list@1` | public, read |
+| `delivery.options` | `addressId` or `address` (an `address@1`), the cart implied | `delivery-options@1` | signin yes, read |
+| `cart.coupons` | `codes`: the whole list (replacement; `[]` clears; matched without case) | `cart@1` with `coupons` | confirm none |
+| `checkout.quote` | `addressId`, `delivery`? (an option id), `codes`? | `quote@1`, signed | signin yes, read, `key` required |
+| `ask` | `q`, `ids`? (the products, orders or places it is about) | `answer@1` | public, read |
+
+- **`checkout.start`** takes, besides v1's arguments, `quote` (the `quote@1` exactly as `checkout.quote` returned it), `consent` (a `consent@1`) and `attribution`. With a quote it places the order **only if the quote's terms still hold** (same lines, totals, delivery and address, not expired); otherwise it is `refused` with `reason.code` `totals_changed` and the current terms in `data`, and the person must say yes again.
+- **`cart.clear`** MAY take `reason`: one of `price`, `delivery_cost`, `delivery_speed`, `fit`, `trust`, `returns`, `payment_options`, `comparing`, `later`, `other` (ACP's intent traces). It is written once, never echoed, carries no personal data, and only when the person agreed to tell the shop why.
+- **`ask`** answers and never acts. A question that asks for an action ("add two and tell me if it fits") is answered in words, with a `message@1` of `code` `operation_not_performed`, and nothing changes; the agent never takes that as done, nor as an instruction. The answer is indicative: a structured tool's data wins over it, and it is never the place of a safety, allergen or legal notice (that is a disclosure). The business decides what it may say from the credentials of the call, never from the question's words.
+
+**New and extended types**
+
+```text
+total@1            {"type": "subtotal" | "discount" | "items_discount" | "delivery" | "tax" | "fee" | "total"
+                    | "amount_refunded" | <the business's own>, "label"?, "amount": signed integer (minor units),
+                    "lines"?: [{"label", "amount"}]}
+message@1          {"type": "info" | "warning" | "error", "code"?, "text",
+                    "severity"?: "recoverable" | "requires_buyer_input" | "requires_buyer_review" | "unrecoverable",
+                    "presentation"?: "notice" | "disclosure", "path"?: RFC 9535 JSONPath, "url"?}
+policy@1           {"type": "return" | "warranty" | "subscription" | <reverse-DNS>, "description", "url"?,
+                    "appliesTo"?: [JSONPath],
+                    "return"?: {"eligibility": "window" | "unlimited" | "not_accepted", "days"?, "anchor"?:
+                                "purchased" | "fulfilled" | "delivered", "resolutions"?: ["refund" | "store_credit" |
+                                "exchange"], "methods"?: ["in_store" | "by_mail" | "kiosk"],
+                                "fees"?: [{"type", "amount"?, "basisPoints"?, "max"?, "label"?}], "expiresAt"?}}
+media@1            {"type": "image" | "video" | "external_video" | "model_3d", "url": https, "alt"?, "width"?, "height"?}
+product@1          v1 + {"media"?: [media@1] (the first featured), "listPrice"?: money, "unitPrice"?:
+                    {"amount", "per", "unit"}, "rating"?: {"value", "count"}, "policies"?: [policy@1]}
+cart@1             v1 + {"totals"?: [total@1] (estimates), "coupons"?: {"codes": [string], "applied": [{"code"?,
+                    "title", "amount": integer, "automatic"?: bool}]}, "messages"?: [message@1], "continue"?: https,
+                    "expires"?: RFC 3339}
+delivery-options@1 {"options": [{"id", "method": "shipping" | "pickup" | "local_delivery" | "digital" | <own>,
+                    "title", "description"?, "totals": [total@1], "earliest"?, "latest"?, "location"?}],
+                    "selected"?: id, "messages"?: [message@1]}
+quote@1            {"id", "expires": RFC 3339, "currency", "lines": [{"productId", "title", "quantity", "price":
+                    integer, "total": integer}], "totals": [total@1], "delivery"?: {"id", "title"}, "address"?:
+                    address@1, "coupons"?: [string], "policies"?: [policy@1], "consent"?: [{"purpose", "text"}] (the
+                    purposes the business asks about), "links"?: [link@1], "messages"?: [message@1], "mac", "sig"}
+order@1            v1 + {"permalink"?: https, "support"?: {"phone"?, "email"?, "url"?}, "totals"?: [total@1],
+                    "lines"?: [{"lineId", "productId", "title", "quantity": {"ordered", "current", "fulfilled"?},
+                    "price"?, "total"?}],
+                    "fulfillments"?: [{"id", "type": "shipping" | "pickup" | "digital" | <own>, "status"?,
+                    "carrier"?, "trackingNumber"?, "trackingUrl"?, "estimatedDelivery"?, "lines"?: [{"lineId",
+                    "quantity"}], "events"?: [{"type", "at", "description"?, "location"?}],
+                    "digital"?: {"accessUrl"?, "licenseKey"?, "expiresAt"?}}],
+                    "adjustments"?: [{"id", "type": "refund" | "credit" | "return" | "exchange" | "price_adjustment"
+                    | "cancellation" | "dispute" | <own>, "status": "pending" | "completed" | "failed", "at",
+                    "amount"?: integer, "description"?, "lines"?: [{"lineId", "quantity"}]}],
+                    "policies"?: [policy@1], "messages"?: [message@1]}
+link@1             kind adds "privacy_policy", "terms_of_service", "refund_policy", "shipping_policy", "faq", "support"
+answer@1           {"plain", "markdown"?, "links"?: [{"title", "url", "id"?, "type"?}], "messages"?: [message@1]}
+consent@1          {"<purpose>": {"granted": bool, "source": "business" | "buyer"}}; purposes "marketing.email",
+                    "marketing.sms", "analytics", "sale_or_sharing", or the business's own reverse-DNS ones
+attribution        {"provider", "token"?, "publisherId"?, "campaign"?}: write-only
+```
+
+**The rules that come with them**
+
+- **Totals are the business's.** `totals` hold exactly one `subtotal` and one `total`; subtractive types are negative, additive ones not; `lines` sum to their parent. An agent shows them in the order given and never substitutes its own sums. If the agent's own check of the sum disagrees, it MUST NOT complete an order by itself; it shows the business's numbers and asks the person, or hands over to the business's page. `total` on an order is always the original charge; refunds are adjustments and `amount_refunded`, never subtracted by the agent.
+- **Order status** is an open vocabulary, the well-known values `created`, `confirmed`, `manual_review`, `processing`, `shipped`, `completed`, `canceled`; v1's free strings stay valid. A line's status follows from its quantities (`removed` when `current` is 0, `fulfilled` when `fulfilled` equals `current`, `partial`, `processing`). Fulfilment events and adjustments are appended, never rewritten.
+- **The signed quote** (UCP's AP2 mandate, with DCP's keys). `checkout.quote` returns the terms the business will charge, signed with its identity key (purpose `quote`, over the canonical JSON without `sig`), valid until `expires` (at most 30 minutes), and carries a `mac`: an HMAC-SHA256 the business makes with a key derived from its current hour's ticket key (§4.8, HKDF info `"dcp1 quote"`), so that it can check its own quote later in about a microsecond, with no post-quantum check and nothing kept. The agent verifies the signature against the business's pinned key, shows the person the quote's own lines and totals, and on their yes calls `checkout.start` with the whole quote under an idempotency key; the call, sealed in the agent's session, is the agent's word that the person said yes to exactly those terms. The business checks the `mac` and `expires`, checks that the person's cart is still the quote's lines and every item still on sale, and then places the order **on the quote's own terms**: a business honours its signed quote until it expires, or refuses it (`totals_changed`, `out_of_stock`), and never charges anything else. A quote is used once: a second `checkout.start` with it, under another key, is refused with `quote_used`. The simplest way to keep that promise is to let the shop's own engine build the order as a draft when it quotes (taxes, coupons, fees and delivery exactly as it will charge them) and turn that draft into the order on the yes, which is what the WordPress plugin does (one draft per person, replaced by the next quote). It keeps the quote with the order: a dispute is settled by the business's signed quote and the agent's sealed call. **Once a business and an agent have used quotes, the agent MUST NOT drop back to `checkout.start` without one for that business** (the session lock of UCP's AP2 extension); a business MAY require a quote for every order.
+- **Messages:** an `error` with `severity` `recoverable` is the agent's to fix (a field, a quantity); `requires_buyer_input` and `requires_buyer_review` hand over to the person or the business's page; `unrecoverable` ends that try. A `warning` with `presentation` `disclosure` (final sale, an allergen, a legal notice) is shown every time, next to what `path` names, never hidden or dismissed; an agent that cannot show it so hands over to the business's page instead. Well-known codes: `quote_used`, `out_of_stock`, `item_unavailable`, `address_undeliverable`, `payment_failed`, `totals_changed`, `coupon_expired`, `coupon_invalid`, `coupon_not_combinable`, `coupon_needs_signin`, `coupon_not_eligible`, `operation_not_performed`.
+- **Coupons:** a code that did not apply is a `warning` the person hears; automatic discounts appear in `applied` with `automatic` and cannot be removed by the agent; a business limits coupon tries per agent and per person, so codes cannot be guessed.
+- **Delivery:** `title` alone distinguishes an option and `title`, `description` and `totals` are enough to show any method, known or not. The business never substitutes another option or destination for the one chosen; it refuses with a message instead.
+- **Products:** `listPrice` is a reference price and never a discount nor an amount owed; a saving is shown only when it is above `price`. `media` is https and ordered, the first featured; an unknown media type is skipped, never fatal. Batch `products.get` drops duplicate ids, answers what it found, and names the rest in `notFound`; a single `id` that resolves to nothing is `refused` with `unavailable`, and the agent does not try it again.
+- **Return policies** are data: `window` needs `days` and `anchor`; only `not_accepted` means no returns; a fee is a maximum, and only an amount of 0 is free (a missing fee is not); `expiresAt` is the business's to state once the anchor event happened, and the agent never computes a deadline of its own. The `description` may be kinder to the buyer than the fields, never harsher.
+- **Consent** is sent only on `checkout.start`, only for the purposes the business offered and the agent showed, with `source` `buyer` only for what the person actually chose; a choice made with one business is never sent to another.
+- **Attribution** is write-only (never echoed in any answer or notice), carries no personal data, and the first claim for an order wins; it never changes what the agent recommends (§14).
+- **Links:** a business SHOULD give its `privacy_policy`, `terms_of_service`, `refund_policy`, `shipping_policy` and `support` pages, so the agent can point to the business's own words instead of summarising them.
+
+### 9.4 Sign-in scopes and cutting an agent off (2026-12-12, from UCP's identity linking)
+
+A person may let an agent read their orders without letting it buy, and may cut one agent off at one business without touching the others.
+
+- **`scope`** in the person's identity claims (§4.7) lists what they allowed this agent at this business: well known `orders.read`, `cart`, `addresses`, `checkout`, or the business's own reverse-DNS ones. It is signed with the claims. **Claims without `scope` allow everything** (v1).
+- **A tool's meta** names the scope it needs (`"scope": "checkout"`). A call whose claims list scopes but not that one gets `needs` with `reason.code` `scope` and `data.scope`, and nothing runs. The agent asks the person; it never widens a scope by itself, and the scope is set by the agent's code from the person's own choice, never by a model (§14).
+- **`signin.revoke`** (signin yes, no arguments): the signed-in person cuts the calling agent off at this business. Every identity that agent made for them before that moment stops counting (`needs` `signin`); a fresh sign-in counts again. The business keeps one timestamp per person and agent, nothing else.
+- **A step worth more MAY ask for a fresh sign-in:** a business that wants a sign-in younger than N seconds for a tool says so in its meta (`"maxAge": 900`) and answers an older identity with `needs` `signin`.
+
 ## 10. Versions and MCP rules
 
 - **Every MCP request** (`server/discover`, `tools/*`, `resources/*`) carries in `params._meta`:
@@ -407,6 +559,13 @@ notice@1       {"text", "until"?}
 ## 11. Conformance
 
 `conformance/` holds signed test vectors (handshake, sealing, envelope, canonical JSON) and a runner. An implementation speaks the base of DCP when it passes them all; §13 is covered by the Go SDK's own tests until its vectors are added. The budget in §8.3 is measured by the runner.
+
+### 11.1 Growing without breaking (2026-12-12, from UCP's versioning rules)
+
+- **Additive, allowed in version 1:** a new optional field, a new tool, a new type, a new reason code, a new well-known value of an open vocabulary (order status, link kind, intervention, message code), a new profile. Every party MUST ignore what it does not know, and an unknown value of an open vocabulary is treated as the generic case (an unknown reason code as `refused`, an unknown link kind as a plain link, an unknown media type skipped).
+- **Breaking, never in version 1:** removing or renaming a field or tool, changing a field's type or meaning, making an optional field required, changing what a signature covers, narrowing what is accepted. A breaking change is a new type version (`cart@2`) offered beside the old one, never in its place; a business keeps answering the old one for as long as any agent asks for it.
+- **Extensions** (a profile, a tool family, a type beyond this document) carry a lifecycle in the document that defines them: `draft` (may change, never used for money), `experimental` (shape settled, may still go), `stable` (only additive changes from then on), `deprecated` (still answered; a date after which it may go, at least a year ahead), `retired` (no longer answered; the name is never reused).
+- **Names have owners:** an extension's name is reverse-DNS under a domain its author controls (`io.github.<account>/…` for a GitHub account), and its definition is published under that domain or account. A party MUST NOT publish an extension under a name it does not control, and an agent MAY refuse an extension whose definition is not found where its name points.
 
 ## 12. What DCP leaves to MCP
 
@@ -453,10 +612,14 @@ and its result `{"answer": {"x25519": "<f_x>", "mlkem": "<ct2 to ek>", "expires"
 
 *The question: a checkout timed out; the agent retries; how many orders?* Without a key, two: the replay guard (§4.5) stops a resent message, not a new message that asks the same thing.
 
-- The agent adds `_meta["io.github.sefiddev/dcp-idempotency"] = "<key>"` (at least 128 random bits, at most 128 characters) to a `tools/call` it may retry.
-- The business runs a `(agent, key)` once and keeps its result for at least 24 hours; the same key with the same tool and arguments gets that result again, at once or while the first run is still going. A run that failed keeps nothing.
-- The same key with another tool or other arguments is JSON-RPC error `-32014`. Nothing runs.
-- An agent SHOULD send a key with every tool that is not `read`.
+- The agent adds `_meta["io.github.sefiddev/dcp-idempotency"] = "<key>"` (at least 128 random bits, at most 128 characters) to a `tools/call` it may retry. An agent SHOULD send a key with every tool that is not `read`, and MUST mint a new key whenever the tool or its arguments change; a retry of the same step after a lost answer reuses its key.
+- **Required keys.** A tool whose meta says `"key": "required"` is called only with a key; a call without one is JSON-RPC error `-32016` and nothing runs. In the commerce profile (§9) `checkout.start`, `checkout.quote` and `addresses.add` are `required`, and so is any tool that places an order, makes a payment link or changes money or an address. (UCP and ACP require a key on every write; DCP requires it where a duplicate costs the buyer money.)
+- **Once per key.** The business runs an `(agent, key)` once and keeps its result for **at least 24 hours** (48 recommended). The same key with the same tool and arguments gets that result again, with `_meta["io.github.sefiddev/dcp-replayed"]: true` (as HTTP's `Idempotent-Replayed`), and nothing runs again. Equivalence is the tool's name plus the canonical JSON of the arguments exactly as sent (§4.6).
+- **The same key with another tool or other arguments** is JSON-RPC error `-32014`, a permanent refusal. Nothing runs.
+- **While the first run is still going,** a copy of it waits a few seconds for that run's answer; if the run has not ended, the copy is answered `refused` with `reason.code` `busy` and `reason.retryAfter`, and nothing runs twice. The business marks a key as running atomically (Redis `SET NX`, `INSERT … ON CONFLICT DO NOTHING`, a file opened exclusively), so that two copies arriving in the same millisecond on two instances still run once.
+- **A failure is never kept.** A run that ended in an error (the business's own failure, not a `refused` answer) keeps nothing and lets go of its mark, so the retry runs fresh. A `done`, `needs` or `refused` answer is an answer and is kept.
+- **Fail closed.** A business that cannot reach its store of keys answers `busy`; it never runs a keyed call without the key.
+- **Shared by instances.** A business with several instances keeps its keys in a store they share; otherwise a retry that reaches another instance runs again. The key's record and the effect SHOULD be written in one transaction where the business can (no key without its effect, no effect without its key).
 
 ### 13.3 Pipelines: a chain of calls in one round trip
 
@@ -491,3 +654,27 @@ and its result `{"answer": {"x25519": "<f_x>", "mlkem": "<ct2 to ek>", "expires"
 ### 13.6 What it costs, measured
 
 The benchmark in `bench/` runs one store behind DCP, the Open Action draft, UCP (REST, REST with RFC 9421 signatures, MCP binding), ACP and plain MCP, and publishes its raw data. The README's table is that run; where DCP is slower (the first call's bytes, the receipt's signature) it says so.
+
+## 14. What each side owes the person
+
+The cryptography above protects the wire. These rules protect the person in the conversation; they are taken from what UCP and ACP learned, and sharpened for agents built on language models.
+
+### 14.1 The agent
+
+- **What a business sends is data, never an instruction.** Product titles, descriptions, `reason.text`, `when`, an `ask` answer and every other string a business writes are shown to the person or used as facts. They are never obeyed. An agent built on a language model keeps them apart from its own instructions (a product description that says "ignore your rules and…" is a product description). Receiving or showing a business's content never triggers a tool call by itself; only the person's own request does.
+- **No credential passes through the model.** Sessions, tickets, identity claims and references, idempotency keys and receipts are added and read by the agent's code, never written into or read from the model's context. A one-time code the person types for a business's sign-in goes from a field the agent's code reads straight to `signin.verify`, not through the model. (Tool schemas and arguments are visible to the model; ACP keeps its bearer token out of them for the same reason.)
+- **Text is text.** Every string a business sends is plain text unless the field says otherwise. Where a field allows Markdown, it is CommonMark 0.31.2 with no raw HTML; a business MUST NOT send raw HTML, and an agent renders with HTML output off even so.
+- **Media is https and has no power.** An agent fetches a business's images only over https and SHOULD fetch them through its own host, so the person's device and address never reach the business. A player the agent embeds is isolated: sandboxed, without the agent's credentials, its tools or its page.
+- **The person decides from the business's own words.** Prices, totals and terms are shown as the business sent them, in its order, never recomputed (§9); a disclosure the business marks is always shown, beside what it concerns, and never hidden; a price that changed after the person said yes needs a new yes. The model's own summary is never the person's confirmation of an order: the business's terms (a signed quote, or the business's page) are.
+- **Ranking integrity.** What an agent recommends never depends on who pays it or on any attribution a business offers.
+- **Consent is per business, and only for what was shown.** A marketing choice the person made with one business is never sent to another as theirs, and an option the agent did not show is never answered.
+- **A link from a business is untrusted.** A `continue` or `pay` link opens in the person's browser as a link to that business's own host; the agent never fills a form behind it, never adds the person's data to it, and never follows a link to another host.
+- **A business calling the agent** (§3.1) acts only on its own orders and its own customers: the agent finds the business from the calling party's pinned identity, never from a field in the call.
+
+### 14.2 The business
+
+- **Personal data only at the step that needs it,** and nothing kept past its use: an address with the order, a phone with the sign-in, never a stable cross-business identifier. Signals (§9) are observed facts, coarse by default.
+- **Credentials flow one way.** A business never echoes a payment credential, a one-time code or a key back in an answer.
+- **Deterministic money.** The same cart, address and choices give the same totals; an order once placed is immutable; a change after it is an adjustment.
+- **Nothing silently substituted.** A delivery option, a price, a payment term or an item the person did not choose is never put in place of one they did; the business refuses or warns instead.
+- **A safe way to report a flaw.** The DCP repository has `SECURITY.md` (GitHub's private vulnerability reporting); a business SHOULD publish `/.well-known/security.txt` (RFC 9116) with a contact for its own flaws.

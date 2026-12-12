@@ -1,0 +1,18 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/policy.json", "title": "policy@1",
+ "type": "object", "required": ["type", "description"],
+ "properties": {
+  "type": {"type": "string"},
+  "description": {"type": "string", "minLength": 1},
+  "url": {"type": "string", "pattern": "^https://"},
+  "appliesTo": {"type": "array", "items": {"type": "string", "pattern": "^\\$"}},
+  "return": {"type": "object", "required": ["eligibility"],
+   "properties": {
+    "eligibility": {"enum": ["window", "unlimited", "not_accepted"]},
+    "days": {"type": "integer", "minimum": 0},
+    "anchor": {"enum": ["purchased", "fulfilled", "delivered"]},
+    "resolutions": {"type": "array", "items": {"enum": ["refund", "store_credit", "exchange"]}},
+    "methods": {"type": "array", "items": {"enum": ["in_store", "by_mail", "kiosk"]}},
+    "fees": {"type": "array", "items": {"type": "object", "required": ["type"], "properties": {"type": {"type": "string"}, "amount": {"type": "integer", "minimum": 0}, "basisPoints": {"type": "integer", "minimum": 0}, "max": {"type": "integer", "minimum": 0}, "label": {"type": "string"}}}},
+    "expiresAt": {"type": "string"}
+   }}
+ }}

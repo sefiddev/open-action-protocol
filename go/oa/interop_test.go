@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestInteropWithTypeScript(t *testing.T) {
 				t.Fatalf("changes: %+v %v", p, err)
 			}
 			tl, err := c.Tools(ctx, site)
-			if err != nil || len(tl.Tools) != 7 || !tl.Tools[0].OAMeta().Public {
+			if err != nil || len(tl.Tools) != 8 || !tl.Tools[0].OAMeta().Public {
 				t.Fatalf("tools: %+v %v", tl, err)
 			}
 			fastPathTS(t, ctx, c, site, me, base)
@@ -115,7 +116,7 @@ func fastPathTS(t *testing.T, ctx context.Context, c *Client, site *Site, me *Cl
 	c.mu.Lock()
 	tk := c.tickets[site.URL]
 	c.mu.Unlock()
-	if !strings.HasPrefix(tk, "t1.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r1.") {
+	if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
 		t.Fatalf("no ticket or sealed reference from TypeScript: %q %q", tk, refOf(r1.Meta[MetaIdentity]))
 	}
 	k := NewKey()
@@ -123,6 +124,9 @@ func fastPathTS(t *testing.T, ctx context.Context, c *Client, site *Site, me *Cl
 	a2, err2 := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me, IdempotencyKey: k})
 	if err != nil || err2 != nil || string(a1.StructuredContent.Data) != string(a2.StructuredContent.Data) {
 		t.Fatalf("idempotent retry: %v %v", err, err2)
+	}
+	if a1.Meta[MetaReplayed] != nil || string(a2.Meta[MetaReplayed]) != "true" {
+		t.Fatalf("only the retry is marked replayed: %s / %s", a1.Meta[MetaReplayed], a2.Meta[MetaReplayed])
 	}
 	if _, err := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 2}, CallOptions{Identity: me, IdempotencyKey: k}); err == nil || !strings.Contains(err.Error(), "-32014") {
 		t.Fatalf("a reused key with other arguments: %v", err)
@@ -135,7 +139,11 @@ func fastPathTS(t *testing.T, ctx context.Context, c *Client, site *Site, me *Cl
 		t.Fatalf("pipeline: %+v %v", steps, err)
 	}
 	args := map[string]string{"addressId": "a1"}
-	r, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me})
+	if _, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me}); err == nil || !strings.Contains(err.Error(), "-32016") {
+		t.Fatalf("an order without an idempotency key must be refused: %v", err)
+	}
+	quoteFlow(t, ctx, c, site, me)
+	r, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me, IdempotencyKey: NewKey()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +240,7 @@ func TestInteropWithPHP(t *testing.T) {
 			if r, _ = c.Call(ctx, site, "boom", nil, CallOptions{}); r.StructuredContent.Reason.Code != ReasonBusy {
 				t.Fatalf("boom: %+v", r.StructuredContent)
 			}
-			if tl, err := c.Tools(ctx, site); err != nil || len(tl.Tools) != 6 {
+			if tl, err := c.Tools(ctx, site); err != nil || len(tl.Tools) != 7 {
 				t.Fatalf("tools: %+v %v", tl, err)
 			}
 			fastPathPHP(t, ctx, c, site, me, base)
@@ -267,7 +275,7 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 	c.mu.Lock()
 	tk := c.tickets[site.URL]
 	c.mu.Unlock()
-	if !strings.HasPrefix(tk, "t1.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r1.") {
+	if !strings.HasPrefix(tk, "t2.") || !strings.HasPrefix(refOf(r1.Meta[MetaIdentity]), "r2.") {
 		t.Fatalf("no ticket or sealed reference from PHP: %q %q", tk, refOf(r1.Meta[MetaIdentity]))
 	}
 	k := NewKey()
@@ -275,6 +283,9 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 	a2, err2 := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 1}, CallOptions{Identity: me, IdempotencyKey: k})
 	if err != nil || err2 != nil || string(a1.StructuredContent.Data) != string(a2.StructuredContent.Data) {
 		t.Fatalf("idempotent retry: %v %v", err, err2)
+	}
+	if a1.Meta[MetaReplayed] != nil || string(a2.Meta[MetaReplayed]) != "true" {
+		t.Fatalf("only the retry is marked replayed: %s / %s", a1.Meta[MetaReplayed], a2.Meta[MetaReplayed])
 	}
 	if _, err := c.Call(ctx, site, "cart.add", map[string]int{"quantity": 2}, CallOptions{Identity: me, IdempotencyKey: k}); err == nil || !strings.Contains(err.Error(), "-32014") {
 		t.Fatalf("a reused key with other arguments: %v", err)
@@ -295,7 +306,11 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 		t.Fatalf("a retried pipeline must give its first answers: %+v %v", again, err)
 	}
 	args := map[string]string{"addressId": "a1"}
-	r, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me})
+	if _, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me}); err == nil || !strings.Contains(err.Error(), "-32016") {
+		t.Fatalf("an order without an idempotency key must be refused: %v", err)
+	}
+	quoteFlow(t, ctx, c, site, me)
+	r, err := c.Call(ctx, site, "checkout.start", args, CallOptions{Identity: me, IdempotencyKey: NewKey()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,5 +322,40 @@ func fastPathPHP(t *testing.T, ctx context.Context, c *Client, site *Site, me *C
 	defer stop()
 	if err := c.Listen(lctx, site, func(context.Context, string, json.RawMessage) *CallResult { return nil }); err == nil || !strings.Contains(err.Error(), "-32601") {
 		t.Fatalf("listen on PHP: %v", err)
+	}
+}
+
+// §9.3 across SDKs: the business seals a quote, the Go agent verifies its signature, an order with the quote is
+// placed, and a quote whose total was changed on the way is refused with totals_changed
+func quoteFlow(t *testing.T, ctx context.Context, c *Client, site *Site, me *Claims) {
+	t.Helper()
+	qr, err := c.Call(ctx, site, "checkout.quote", map[string]string{"addressId": "a1"}, CallOptions{Identity: me, IdempotencyKey: NewKey()})
+	if err != nil || qr.StructuredContent.Status != StatusDone {
+		t.Fatalf("quote: %v %+v", err, qr)
+	}
+	q, err := VerifyQuote(site, qr.StructuredContent.Data, time.Now())
+	if err != nil {
+		t.Fatalf("the business's quote must verify: %v (%s)", err, qr.StructuredContent.Data)
+	}
+	r, err := c.Call(ctx, site, "checkout.start", map[string]any{"addressId": "a1", "quote": q}, CallOptions{Identity: me, IdempotencyKey: NewKey()})
+	if err != nil || r.StructuredContent.Status != StatusDone {
+		t.Fatalf("an order with its quote: %v %+v", err, r)
+	}
+	q["totals"] = []map[string]any{{"type": "subtotal", "amount": 1}, {"type": "total", "amount": 1}}
+	r, err = c.Call(ctx, site, "checkout.start", map[string]any{"addressId": "a1", "quote": q}, CallOptions{Identity: me, IdempotencyKey: NewKey()})
+	if err != nil || r.StructuredContent.Status != StatusRefused || r.StructuredContent.Reason.Code != "totals_changed" {
+		t.Fatalf("a changed quote must be refused with totals_changed: %v %+v", err, r)
+	}
+	// §3.4: the business's signed document says which steps it may ask for, in any SDK
+	if !slices.Contains(site.Doc.Interventions, "quote") {
+		t.Fatalf("the business's document must list its interventions: %v", site.Doc.Interventions)
+	}
+	// §9.4: claims that allow only reading orders do not buy, in any SDK; the scope travels in the signed claims
+	readOnly := *me
+	readOnly.Scope = []string{"orders.read"}
+	readOnly.Phone += "9"
+	r, err = c.Call(ctx, site, "checkout.start", map[string]any{"addressId": "a1"}, CallOptions{Identity: &readOnly, IdempotencyKey: NewKey()})
+	if err != nil || r.StructuredContent.Status != StatusNeeds || r.StructuredContent.Reason.Code != ReasonScope {
+		t.Fatalf("a read-only scope must not buy: %v %+v", err, r)
 	}
 }

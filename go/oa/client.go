@@ -63,6 +63,7 @@ type Client struct {
 	sessions map[string]*oacrypto.Session
 	tickets  map[string]string // each site's session ticket, when it gave one (§4.8)
 	claims   map[string]signedClaims
+	safe     *http.Client // the §3.2 client, made once when HTTP is nil
 }
 
 type signedClaims struct {
@@ -139,7 +140,12 @@ func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 20 * time.Second}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.safe == nil {
+		c.safe = SafeHTTPClient(20 * time.Second) // §3.2: https, no redirect, no special-use address
+	}
+	return c.safe
 }
 
 // ErrKeyChanged is a business whose key changed without being signed by the pinned key; its owner must confirm it.
@@ -155,6 +161,9 @@ func (c *Client) Discover(ctx context.Context, docURL string) (*Site, error) {
 		return prev, nil
 	}
 	c.mu.Unlock()
+	if err := CheckFetchURL(docURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, docURL, nil)
 	if err != nil {
 		return nil, err

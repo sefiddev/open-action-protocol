@@ -16,7 +16,7 @@ $k = json_decode(file_get_contents($keys), true);
 $host = $_SERVER['HTTP_HOST'];
 $tool = function ($name, $meta, $fn) { return array('name' => $name, 'meta' => $meta, 'handle' => $fn); };
 $srv = new Server(array(
-    'name' => 'PHP shop', 'endpoint' => "http://$host/oa", 'host' => $host,
+    'name' => 'PHP shop', 'interventions' => array('signin_code', 'form', 'quote', 'continue'), 'endpoint' => "http://$host/oa", 'host' => $host,
     'identity' => new Identity(hex2bin($k['id'])), 'signKid' => 's1', 'kems' => array('k1' => new KemKey(hex2bin($k['kem']))),
     'agents' => function ($url) {
         if ($url !== 'https://agent.example/.well-known/open-action.json') return null;
@@ -28,6 +28,10 @@ $srv = new Server(array(
     'seen' => function ($sid, $nonce) use ($dir) { $f = "$dir/n-" . md5("$sid|$nonce"); if (is_file($f)) return true; touch($f); return false; },
     // a keyed call's result (§13.2), in a file as a shop keeps it in its database
     'ids' => function ($key, $value = null) use ($dir) { $f = "$dir/i-" . md5($key); if ($value === null) return is_file($f) ? json_decode(file_get_contents($f), true) : null; file_put_contents($f, json_encode($value)); return null; },
+    // §13.2: a keyed call marked running with an exclusive file, let go of when it fails
+    'claim' => function ($key, $hash = null, $ttl = 0) use ($dir) { $f = "$dir/c-" . md5($key); if ($hash === null) { @unlink($f); return true; } $h = @fopen($f, 'x'); if ($h === false) return false; fclose($h); return true; },
+    // §4.8: the hourly ticket keys, one file an hour in this shop's own directory
+    'ticketKeys' => new \SefidDev\OpenAction\FileTicketKeys("$dir/ticket-keys"),
     'kept' => function ($key, $value = null) use ($dir) { $f = "$dir/k-" . md5($key); if ($value === null) return is_file($f) ? json_decode(file_get_contents($f), true) : null; file_put_contents($f, json_encode($value)); return null; },
     'tools' => array(
         $tool('products.search', array('public' => true, 'read' => true), function ($c) { return Protocol::answer(Protocol::done('product-list@1', array('products' => array(array('id' => '1', 'title' => (string) $c['args']['q']))), array('mode' => 'ttl', 'ttl' => 60, 'scope' => 'public'))); }),
@@ -40,7 +44,12 @@ $srv = new Server(array(
         $tool('orders.list', array('signin' => 'yes'), function () { return Protocol::answer(Protocol::refused('refused', 'No orders yet.')); }),
         $tool('boom', array(), function () { throw new RuntimeException('db down'); }),
         // DCP 1.0's fast path (§13): a confirmed action carries a receipt
-        $tool('checkout.start', array('signin' => 'yes', 'confirm' => 'yes'), function ($c) { return Protocol::answer(Protocol::done('order@1', array('id' => 'o-' . (string) ($c['args']['addressId'] ?? ''), 'status' => 'pending', 'links' => array(array('url' => 'https://shop.example/pay', 'label' => 'Pay', 'kind' => 'pay'))))); }),
+        // §9.3: the signed quote, and an order that is placed only while the quote's terms hold
+        $tool('checkout.quote', array('signin' => 'yes', 'read' => true, 'key' => 'required'), function ($c) use (&$srv) { return Protocol::answer(Protocol::done('quote@1', $srv->sealQuote(array('id' => 'q-' . (string) ($c['args']['addressId'] ?? ''), 'currency' => 'IRR', 'lines' => array(array('productId' => '1', 'title' => 'Shahnameh', 'quantity' => 1, 'price' => 900, 'total' => 900)), 'totals' => array(array('type' => 'subtotal', 'amount' => 900), array('type' => 'delivery', 'amount' => 100), array('type' => 'total', 'amount' => 1000)))))); }),
+        $tool('checkout.start', array('signin' => 'yes', 'confirm' => 'yes', 'key' => 'required', 'scope' => 'checkout'), function ($c) use (&$srv) {
+            if (isset($c['args']['quote']) && $srv->openQuote($c['args']['quote']) === null) return Protocol::answer(Protocol::refused('totals_changed', 'The price changed; here are the new terms.'));
+            return Protocol::answer(Protocol::done('order@1', array('id' => 'o-' . (string) ($c['args']['addressId'] ?? ''), 'status' => 'pending', 'links' => array(array('url' => 'https://shop.example/pay', 'label' => 'Pay', 'kind' => 'pay')))));
+        }),
     ),
 ));
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);

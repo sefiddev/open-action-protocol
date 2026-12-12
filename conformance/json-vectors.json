@@ -1,0 +1,17 @@
+{
+  "about": "Spec §4.6: JSON every DCP SDK must refuse (two parsers could read it differently) or canonicalise to the same bytes. Each SDK runs every case.",
+  "cases": [
+    {"name": "a key twice", "json": "{\"a\":1,\"a\":2}", "ok": false},
+    {"name": "a key twice, deep", "json": "{\"x\":{\"b\":1,\"b\":1}}", "ok": false},
+    {"name": "a key twice, once escaped", "json": "{\"a\":1,\"\\u0061\":2}", "ok": false},
+    {"name": "the same key in two objects", "json": "[{\"a\":1},{\"a\":2}]", "ok": true, "canonical": "[{\"a\":1},{\"a\":2}]"},
+    {"name": "keys sorted", "json": "{\"b\":2,\"a\":{\"d\":1,\"c\":2}}", "ok": true, "canonical": "{\"a\":{\"c\":2,\"d\":1},\"b\":2}"},
+    {"name": "an integer a double cannot hold", "json": "{\"amount\":9007199254740993}", "ok": false},
+    {"name": "the largest safe integer", "json": "9007199254740991", "ok": true, "canonical": "9007199254740991"},
+    {"name": "a large integer a double holds (JCS)", "json": "123456789012345680000", "ok": true, "canonical": "123456789012345680000"},
+    {"name": "a lone high surrogate", "json": "\"\\ud800\"", "ok": false},
+    {"name": "a lone low surrogate", "json": "\"\\udc00x\"", "ok": false},
+    {"name": "a surrogate pair", "json": "\"\\ud83d\\ude00\"", "ok": true, "canonical": "\"😀\""},
+    {"name": "a high surrogate then text", "json": "\"\\ud83dx\"", "ok": false}
+  ]
+}

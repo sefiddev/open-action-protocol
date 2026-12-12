@@ -35,11 +35,29 @@ type Document struct {
 	Keys       Keys     `json:"keys"`
 	Notices    string   `json:"notices,omitempty"`
 	Profiles   []string `json:"profiles,omitempty"`
+	// Interventions: in an agent's document, the steps it can carry out with the person; in a business's, the steps
+	// it may ask for (§3.4). Well known: signin_code, form, quote, disclosure, continue, payment_page.
+	Interventions []string `json:"interventions,omitempty"`
 	// DCP is "1" when the business speaks DCP 1.0 in full (the hello, pipelines, …, §13); empty for a business built
 	// on the Open Action draft, which every DCP party still talks to. Signed with the rest.
-	DCP    string `json:"dcp,omitempty"`
-	Issued string `json:"issued"`
-	Sig    string `json:"sig,omitempty"`
+	DCP string `json:"dcp,omitempty"`
+	// Rotation is the previous identity key vouching for the new first key, published for at least 7 days after a
+	// key change, so every party that pinned the old key moves its pin to the new one (spec §3.3)
+	Rotation *Rotation `json:"rotation,omitempty"`
+	Issued   string    `json:"issued"`
+	Sig      string    `json:"sig,omitempty"`
+}
+
+// Rotation is signed by the old key over RotationBytes.
+type Rotation struct {
+	FromAlg string `json:"fromAlg"`
+	From    string `json:"from"`
+	Sig     string `json:"sig"`
+}
+
+// RotationBytes are what the old key signs: both keys and the document's issue time.
+func RotationBytes(from, to oacrypto.PublicIdentity, issued string) ([]byte, error) {
+	return oacrypto.CanonicalOf(map[string]string{"fromAlg": from.Alg, "from": from.Encode(), "toAlg": to.Alg, "to": to.Encode(), "issued": issued})
 }
 
 // SignKey is the document's first signing key, the one that signs it.
@@ -80,9 +98,26 @@ func (d *Document) KEMKey(hybrid bool) (string, oacrypto.PublicKEM, error) {
 
 // SignDocument fills Issued and Sig and returns the published bytes.
 func SignDocument(d Document, id *oacrypto.Identity, now time.Time) ([]byte, error) {
+	return SignDocumentRotated(d, id, nil, now)
+}
+
+// SignDocumentRotated is SignDocument after a key change: prev, the identity before id, vouches for id (spec §3.3).
+func SignDocumentRotated(d Document, id, prev *oacrypto.Identity, now time.Time) ([]byte, error) {
 	d.OpenAction, d.Sig = "1", ""
 	if d.Issued == "" {
 		d.Issued = now.UTC().Format(time.RFC3339)
+	}
+	d.Rotation = nil
+	if prev != nil {
+		b, err := RotationBytes(prev.Public(), id.Public(), d.Issued)
+		if err != nil {
+			return nil, err
+		}
+		sig, err := prev.Sign(oacrypto.PurposeRotation, b)
+		if err != nil {
+			return nil, err
+		}
+		d.Rotation = &Rotation{FromAlg: prev.Public().Alg, From: prev.Public().Encode(), Sig: sig}
 	}
 	body, err := oacrypto.CanonicalOf(d)
 	if err != nil {
@@ -109,15 +144,33 @@ func VerifyDocument(body []byte, pinned *oacrypto.PublicIdentity) (*Document, er
 	if err != nil {
 		return nil, err
 	}
-	key, err := d.SignKey()
+	own, err := d.SignKey()
 	if err != nil {
 		return nil, err
 	}
-	if pinned != nil {
-		key = *pinned
-	}
-	if err := key.Verify(oacrypto.PurposeDiscovery, signed, d.Sig); err != nil {
-		return nil, fmt.Errorf("open action: discovery signature: %w", err)
+	switch {
+	case pinned == nil || samePublic(*pinned, own):
+		if err := own.Verify(oacrypto.PurposeDiscovery, signed, d.Sig); err != nil {
+			return nil, fmt.Errorf("open action: discovery signature: %w", err)
+		}
+	case pinned.Verify(oacrypto.PurposeDiscovery, signed, d.Sig) == nil:
+		// the key changed and the pinned key signed the new document (the rule before §3.3; still taken)
+	default:
+		// §3.3: the document is signed by its own new key, and the pinned (old) key vouches for that key
+		if err := own.Verify(oacrypto.PurposeDiscovery, signed, d.Sig); err != nil {
+			return nil, fmt.Errorf("open action: discovery signature: %w", err)
+		}
+		r := d.Rotation
+		if r == nil || r.FromAlg != pinned.Alg || r.From != pinned.Encode() {
+			return nil, errors.New("open action: the key changed and the pinned key does not vouch for the new one")
+		}
+		b, err := RotationBytes(*pinned, own, d.Issued)
+		if err != nil {
+			return nil, err
+		}
+		if err := pinned.Verify(oacrypto.PurposeRotation, b, r.Sig); err != nil {
+			return nil, fmt.Errorf("open action: rotation signature: %w", err)
+		}
 	}
 	switch d.PQ {
 	case "required", "preferred", "none":
@@ -133,10 +186,12 @@ type Claims struct {
 	Phone string `json:"phone,omitempty"`
 	Email string `json:"email,omitempty"`
 	Via   string `json:"via,omitempty"` // "business" (the business's own sign-in) or "messenger"
-	IAT   int64  `json:"iat"`
-	Exp   int64  `json:"exp"`
-	Aud   string `json:"aud"`
-	Sig   string `json:"sig,omitempty"`
+	// Scope is what the person allowed this agent to do at this business (§9.4); empty allows everything (v1)
+	Scope []string `json:"scope,omitempty"`
+	IAT   int64    `json:"iat"`
+	Exp   int64    `json:"exp"`
+	Aud   string   `json:"aud"`
+	Sig   string   `json:"sig,omitempty"`
 }
 
 // SignClaims signs the person's claims for one business host.
@@ -178,3 +233,5 @@ func VerifyClaims(body []byte, agent oacrypto.PublicIdentity, aud string, now ti
 	}
 	return &c, nil
 }
+
+func samePublic(a, b oacrypto.PublicIdentity) bool { return a.Alg == b.Alg && a.Encode() == b.Encode() }

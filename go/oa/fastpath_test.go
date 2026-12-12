@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/sefiddev/dcp/go/oacrypto"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,3 +282,133 @@ func TestAgentWithDraftBusiness(t *testing.T) {
 		t.Fatal("a pipeline was sent to a business that does not speak it")
 	}
 }
+
+// §13.2, the rules taken from UCP and ACP (SEP #120): a tool that changes money is taken only with a key; a retry is
+// marked replayed; a failed run is never kept; two instances sharing a store run a key once; a retry while the first
+// run is still going waits a little and is then answered busy; a store that fails is busy, never a run without the key
+func TestIdempotencyRules(t *testing.T) {
+	w, runs := fastWorld(t)
+	ctx := context.Background()
+	fails := atomic.Int64{}
+	slow := make(chan struct{})
+	w.srv.Tools = append(w.srv.Tools,
+		Tool{Def: ToolDef{Name: "checkout.start"}, Meta: ToolMeta{Confirm: "yes", Key: "required"},
+			Handle: func(_ context.Context, c *Call) (*CallResult, error) {
+				runs.Add(1)
+				return Answer(Done("order@1", map[string]string{"id": "o1"})), nil
+			}},
+		Tool{Def: ToolDef{Name: "flaky"}, Meta: ToolMeta{},
+			Handle: func(_ context.Context, c *Call) (*CallResult, error) {
+				if fails.Add(1) == 1 {
+					return nil, errors.New("the shop's database blinked")
+				}
+				return Answer(Done("", map[string]int{"ok": 1})), nil
+			}},
+		Tool{Def: ToolDef{Name: "slow"}, Meta: ToolMeta{},
+			Handle: func(_ context.Context, c *Call) (*CallResult, error) {
+				<-slow
+				return Answer(Done("", map[string]int{"ok": 1})), nil
+			}})
+	w.srv.once = sync.Once{}
+
+	_, err := w.client.Call(ctx, w.site, "checkout.start", map[string]string{"addressId": "a"}, CallOptions{})
+	var rpc *RPCError
+	if !errors.As(err, &rpc) || rpc.Code != CodeIdempotencyRequired || runs.Load() != 0 {
+		t.Fatalf("a money tool without a key must be refused before it runs: %v, %d runs", err, runs.Load())
+	}
+	key := NewKey()
+	first, err := w.client.Call(ctx, w.site, "checkout.start", map[string]string{"addressId": "a"}, CallOptions{IdempotencyKey: key})
+	if err != nil || first.Meta[MetaReplayed] != nil {
+		t.Fatalf("the first run is not a replay: %v %v", err, first.Meta)
+	}
+	again, err := w.client.Call(ctx, w.site, "checkout.start", map[string]string{"addressId": "a"}, CallOptions{IdempotencyKey: key})
+	if err != nil || string(again.Meta[MetaReplayed]) != "true" || runs.Load() != 1 {
+		t.Fatalf("a retry must be the first answer, marked replayed: %v %s, %d runs", err, again.Meta[MetaReplayed], runs.Load())
+	}
+
+	// a failure is never kept: the retry with the same key runs again and succeeds
+	fk := NewKey()
+	r1, _ := w.client.Call(ctx, w.site, "flaky", map[string]int{}, CallOptions{IdempotencyKey: fk})
+	r2, err := w.client.Call(ctx, w.site, "flaky", map[string]int{}, CallOptions{IdempotencyKey: fk})
+	if r1 == nil || r1.StructuredContent.Status != StatusRefused || err != nil || r2.StructuredContent.Status != StatusDone || fails.Load() != 2 {
+		t.Fatalf("a failed run must not be kept: %+v %+v %v %d", r1, r2, err, fails.Load())
+	}
+
+	// a retry while the first run still goes: answered busy after a short wait, with retryAfter
+	sk := NewKey()
+	done := make(chan *CallResult, 1)
+	go func() {
+		r, _ := w.client.Call(ctx, w.site, "slow", map[string]int{}, CallOptions{IdempotencyKey: sk})
+		done <- r
+	}()
+	time.Sleep(100 * time.Millisecond)
+	busy, err := w.client.Call(ctx, w.site, "slow", map[string]int{}, CallOptions{IdempotencyKey: sk})
+	close(slow)
+	if err != nil || busy.StructuredContent.Status != StatusRefused || busy.StructuredContent.Reason.Code != ReasonBusy || busy.StructuredContent.Reason.RetryAfter == 0 {
+		t.Fatalf("an in-flight duplicate must be busy with retryAfter: %v %+v", err, busy)
+	}
+	if r := <-done; r == nil || r.StructuredContent.Status != StatusDone {
+		t.Fatal("the first run must finish")
+	}
+
+	// a store that cannot be reached is busy, and nothing runs
+	w.srv.Kept = brokenKept{}
+	before := runs.Load()
+	b, err := w.client.Call(ctx, w.site, "checkout.start", map[string]string{"addressId": "b"}, CallOptions{IdempotencyKey: NewKey()})
+	if err != nil || b.StructuredContent.Reason == nil || b.StructuredContent.Reason.Code != ReasonBusy || runs.Load() != before {
+		t.Fatalf("a broken store must fail closed: %v %+v", err, b)
+	}
+}
+
+// two instances of one business behind a round-robin balancer, sharing a Kept (and the hour's ticket key): a retry
+// that reaches the other instance runs nothing twice
+func TestIdempotencySharedAcrossInstances(t *testing.T) {
+	w, runs := fastWorld(t)
+	ctx := context.Background()
+	shared, keys := &MemoryKept{}, &oacrypto.MemoryTicketKeys{}
+	var inst [2]*Server
+	for i := range inst {
+		inst[i] = &Server{Doc: w.srv.Doc, Host: w.srv.Host, Identity: w.srv.Identity, KEMs: w.srv.KEMs, SignKID: w.srv.SignKID,
+			Agents: w.srv.Agents, Replay: &oacrypto.MemoryGuard{}, Tools: w.srv.Tools, Kept: shared, TicketKeys: keys}
+	}
+	var next atomic.Int64
+	served := [2]atomic.Int64{}
+	mux := http.NewServeMux()
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	mux.HandleFunc("/oa", func(rw http.ResponseWriter, r *http.Request) {
+		i := int(next.Add(1)) % 2
+		served[i].Add(1)
+		inst[i].ServeHTTP(rw, r)
+	})
+	mux.HandleFunc(WellKnown, inst[0].ServeDiscovery)
+	for _, s := range inst {
+		s.Doc.Endpoint = ts.URL + "/oa"
+		s.Host = strings.TrimPrefix(ts.URL, "http://")
+	}
+	c := &Client{Identity: w.client.Identity, AgentURL: w.client.AgentURL, PQ: "preferred", Pins: &MemoryPins{}}
+	site, err := c.Discover(ctx, ts.URL+WellKnown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := NewKey()
+	for i := 0; i < 4; i++ {
+		if _, err := c.Call(ctx, site, "order.place", map[string]string{"item": "x"}, CallOptions{IdempotencyKey: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runs.Load() != 1 || served[0].Load() == 0 || served[1].Load() == 0 {
+		t.Fatalf("four tries of one key on two instances: %d runs, served %d/%d", runs.Load(), served[0].Load(), served[1].Load())
+	}
+}
+
+type brokenKept struct{}
+
+func (brokenKept) Claim(context.Context, string, [32]byte, time.Duration) (bool, error) {
+	return false, errors.New("redis is down")
+}
+func (brokenKept) Get(context.Context, string) ([32]byte, []byte, bool, error) {
+	return [32]byte{}, nil, false, errors.New("redis is down")
+}
+func (brokenKept) Put(context.Context, string, [32]byte, []byte, time.Duration) error { return nil }
+func (brokenKept) Drop(context.Context, string) error                                 { return nil }

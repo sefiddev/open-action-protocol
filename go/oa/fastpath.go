@@ -29,6 +29,10 @@ const (
 
 	// CodeIdempotencyConflict: the key was used before with another request.
 	CodeIdempotencyConflict = -32014
+	// CodeIdempotencyRequired: the tool changes money or an address and is called only with a key (§13.2).
+	CodeIdempotencyRequired = -32016
+	// MetaReplayed marks a result given again for a key that already ran (§13.2), as HTTP's Idempotent-Replayed.
+	MetaReplayed = "io.github.sefiddev/dcp-replayed"
 	// CodeEarlyRefused: the request may not ride the first flight; send it in the session.
 	CodeEarlyRefused = -32015
 
@@ -48,60 +52,154 @@ func (s *Server) full() bool  { return s.Legacy == "" }
 
 // ───────────────────────── idempotency (§13.2) ─────────────────────────
 
-type keptResult struct {
-	hash  [32]byte
-	res   *CallResult
-	until time.Time
-	done  chan struct{} // closed when the first run has ended
+// Kept is where a business keeps its keyed calls (§13.2), shared by its instances so that a retry reaching another
+// instance still runs nothing twice. Claim marks a key as running, with the request's hash, unless the key is known
+// (atomically: Redis SET NX, INSERT … ON CONFLICT DO NOTHING); Get reads it (result nil while it runs); Put keeps a
+// finished result; Drop forgets a run that failed, so a retry runs fresh (a failure is never kept). A store that
+// cannot be reached fails closed: the call is answered busy, never run without the key.
+type Kept interface {
+	Claim(ctx context.Context, key string, hash [32]byte, ttl time.Duration) (claimed bool, err error)
+	Get(ctx context.Context, key string) (hash [32]byte, result []byte, found bool, err error)
+	Put(ctx context.Context, key string, hash [32]byte, result []byte, ttl time.Duration) error
+	Drop(ctx context.Context, key string) error
 }
 
-type results struct {
+// MemoryKept keeps keyed calls in this process: one instance.
+type MemoryKept struct {
 	mu   sync.Mutex
-	kept map[string]*keptResult
+	kept map[string]*memKept
+	Now  func() time.Time
 }
 
-// once runs the call the first time a key is seen and gives the kept result after that; conflict when the key
-// comes back with another request. A run that fails keeps nothing, so the retry runs again.
-func (r *results) once(ctx context.Context, key string, hash [32]byte, now time.Time, run func() (*CallResult, error)) (res *CallResult, conflict bool, err error) {
-	r.mu.Lock()
-	if r.kept == nil {
-		r.kept = map[string]*keptResult{}
+type memKept struct {
+	hash   [32]byte
+	result []byte
+	until  time.Time
+}
+
+func (m *MemoryKept) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
 	}
-	if k, ok := r.kept[key]; ok && now.Before(k.until) {
-		r.mu.Unlock()
-		select {
-		case <-k.done:
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		}
-		if k.hash != hash {
-			return nil, true, nil
-		}
-		if k.res == nil { // the first run failed; this one is the first again
-			return r.once(ctx, key, hash, now, run)
-		}
-		return k.res, false, nil
+	return time.Now()
+}
+
+func (m *MemoryKept) Claim(_ context.Context, key string, hash [32]byte, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if m.kept == nil {
+		m.kept = map[string]*memKept{}
 	}
-	if len(r.kept) > 200_000 {
-		for id, k := range r.kept {
+	if k, ok := m.kept[key]; ok && now.Before(k.until) {
+		return false, nil
+	}
+	if len(m.kept) > 200_000 {
+		for id, k := range m.kept {
 			if !now.Before(k.until) {
-				delete(r.kept, id)
+				delete(m.kept, id)
 			}
 		}
 	}
-	k := &keptResult{hash: hash, until: now.Add(IdempotencyLife), done: make(chan struct{})}
-	r.kept[key] = k
-	r.mu.Unlock()
-	res, err = run()
-	r.mu.Lock()
-	if err != nil {
-		delete(r.kept, key)
-	} else {
-		k.res = res
+	m.kept[key] = &memKept{hash: hash, until: now.Add(ttl)}
+	return true, nil
+}
+
+func (m *MemoryKept) Get(_ context.Context, key string) ([32]byte, []byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.kept[key]
+	if !ok || !m.now().Before(k.until) {
+		return [32]byte{}, nil, false, nil
 	}
-	r.mu.Unlock()
-	close(k.done)
-	return res, false, err
+	return k.hash, k.result, true, nil
+}
+
+func (m *MemoryKept) Put(_ context.Context, key string, hash [32]byte, result []byte, ttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.kept == nil {
+		m.kept = map[string]*memKept{}
+	}
+	m.kept[key] = &memKept{hash: hash, result: result, until: m.now().Add(ttl)}
+	return nil
+}
+
+func (m *MemoryKept) Drop(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.kept, key)
+	return nil
+}
+
+// keyedOutcome is what a keyed call came to.
+type keyedOutcome int
+
+const (
+	keyedRan keyedOutcome = iota
+	keyedReplayed
+	keyedConflict
+	keyedBusy
+)
+
+// inFlightWait is how long a retry waits for the first run of its key before it is answered busy (§13.2).
+const inFlightWait = 3 * time.Second
+
+// keyedOnce runs a keyed call the first time its key is seen and gives the kept result after that. The same key with
+// another request is a conflict; a retry while the first run is still going waits for it a little, then is busy; a
+// run that failed keeps nothing, so the next one runs. A store that fails is busy (fail closed).
+func (s *Server) keyedOnce(ctx context.Context, key string, hash [32]byte, run func() (*CallResult, error)) (*CallResult, keyedOutcome, error) {
+	kept := s.kept()
+	for attempt := 0; attempt < 3; attempt++ {
+		claimed, err := kept.Claim(ctx, key, hash, IdempotencyLife)
+		if err != nil {
+			s.log().Error("open action: idempotency store", "err", err)
+			return nil, keyedBusy, nil
+		}
+		if claimed {
+			res, err := run()
+			if err != nil {
+				_ = kept.Drop(ctx, key)
+				return nil, keyedRan, err
+			}
+			if b, merr := json.Marshal(res); merr == nil {
+				if perr := kept.Put(ctx, key, hash, b, IdempotencyLife); perr != nil {
+					s.log().Error("open action: idempotency store", "err", perr)
+				}
+			}
+			return res, keyedRan, nil
+		}
+		deadline := s.now().Add(inFlightWait)
+		for {
+			h, b, found, err := kept.Get(ctx, key)
+			if err != nil {
+				s.log().Error("open action: idempotency store", "err", err)
+				return nil, keyedBusy, nil
+			}
+			if !found {
+				break // the first run failed and was forgotten: claim it again
+			}
+			if h != hash {
+				return nil, keyedConflict, nil
+			}
+			if b != nil {
+				var res CallResult
+				if json.Unmarshal(b, &res) != nil {
+					return nil, keyedBusy, nil
+				}
+				return &res, keyedReplayed, nil
+			}
+			if !s.now().Before(deadline) {
+				return nil, keyedBusy, nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil, keyedBusy, ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	return nil, keyedBusy, nil
 }
 
 func idempotencyKey(meta map[string]json.RawMessage) string {
@@ -481,6 +579,9 @@ func (s *Server) hello(ctx context.Context, req Request) *Response {
 	}
 	if s.Agents == nil || (s.Sessions == nil && s.tickets == nil) {
 		return rpcErr(req.ID, CodeRefused, "sessions are off")
+	}
+	if ok, wait := s.shakes.allow(s.Limit, h.Agent, s.now()); !ok {
+		return tooMany(req.ID, wait) // §4.9: before any lookup or cryptography
 	}
 	a, err := s.Agents.Agent(ctx, h.Agent)
 	if err != nil {

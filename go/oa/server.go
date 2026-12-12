@@ -61,6 +61,18 @@ type AgentInfo struct {
 	Hybrid bool
 	// Notices is where to send change notices.
 	Notices string
+	// Interventions are the steps the agent's document says it can carry out with the person (§3.4)
+	Interventions []string
+}
+
+// AgentCan says whether the calling agent's document lists an intervention (§3.4): a business asks for a step only
+// when the agent can carry it out, and otherwise answers with its own page to continue on.
+func (s *Server) AgentCan(ctx context.Context, c *Call, what string) bool {
+	if s.Agents == nil || c == nil || c.Agent == "" {
+		return false
+	}
+	a, err := s.Agents.Agent(ctx, c.Agent)
+	return err == nil && slices.Contains(a.Interventions, what)
 }
 
 // Agents finds an agent by its discovery URL: pinned in config, or fetched and pinned on first contact.
@@ -127,21 +139,33 @@ type Server struct {
 	Doc      Document // name, endpoint, pq, notices and profiles; keys are filled from Identity and KEMs
 	Host     string   // this business's host, the aud of identities
 	Identity *oacrypto.Identity
-	KEMs     map[string]*oacrypto.KEMKey // by kid; the first published is Doc.Keys.KEM[0]
-	SignKID  string
-	Agents   Agents
-	Sessions Sessions
-	Replay   oacrypto.ReplayGuard
+	// PreviousIdentity, for at least 7 days after a key change, vouches for Identity in the document (spec §3.3), so
+	// every agent that pinned the old key moves its pin to the new one
+	PreviousIdentity *oacrypto.Identity
+	KEMs             map[string]*oacrypto.KEMKey // by kid; the first published is Doc.Keys.KEM[0]
+	SignKID          string
+	Agents           Agents
+	Sessions         Sessions
+	Replay           oacrypto.ReplayGuard
 	// KeepSessions keeps each session here even when its agent carries it as a ticket (§4.8): for a business that
 	// seals notices to its agents down their own sessions (§3.1); without it a ticketed session is kept nowhere
 	KeepSessions bool
 	// GuardReads remembers every sealed message's nonce, reads too: DCP's rule before 2026-12-12 (§4.5 now lets reads
 	// go unremembered); for a business that wants it, and for measuring the difference
 	GuardReads bool
-	Tools      []Tool
-	Knowledge  Knowledge
-	Feed       Feed
-	Version    string
+	// TicketKeys holds the random hourly ticket keys (§4.8), shared by every instance of this business: one record per
+	// hour, never one per agent. Nil keeps them in this process (one instance; a restart makes agents shake hands
+	// again once); several instances give the same store (Redis SET NX, a table row per hour).
+	TicketKeys oacrypto.TicketKeys
+	// Kept holds keyed calls (§13.2), shared by every instance so a retry that reaches another runs nothing twice; nil
+	// keeps them in this process (one instance).
+	Kept Kept
+	// Limit bounds handshakes per agent and in all, per minute (§4.9); the zero value takes the defaults (60, 600)
+	Limit     HandshakeLimit
+	Tools     []Tool
+	Knowledge Knowledge
+	Feed      Feed
+	Version   string
 	// Path is the endpoint's public path, which sealed messages are bound to, when a proxy in front rewrites it
 	// (default: the request's own path).
 	Path string
@@ -157,7 +181,8 @@ type Server struct {
 	ids     identities        // verified identities by agent and reference (1.1, §4.7.1)
 	tickets *oacrypto.Tickets // session tickets and sealed references (§4.8): nothing kept per agent
 	opened  openedTickets     // tickets this instance opened lately: a cache, never the truth
-	results results           // results kept by idempotency key (2, §13.2)
+	memKept MemoryKept        // keyed calls (§13.2) when no shared Kept is given
+	shakes  handshakes        // handshakes this minute (§4.9)
 	listen  listeners         // calls waiting for agents that listen (2, §13.5)
 	Log     *slog.Logger
 	Now     func() time.Time
@@ -182,10 +207,22 @@ func (s *Server) log() *slog.Logger {
 	return slog.Default()
 }
 
+// kept is the store of keyed calls: the business's own, or this process.
+func (s *Server) kept() Kept {
+	if s.Kept != nil {
+		return s.Kept
+	}
+	return &s.memKept
+}
+
 func (s *Server) setup() {
 	s.once.Do(func() {
 		if s.Identity != nil && s.full() {
-			s.tickets = &oacrypto.Tickets{Seed: s.Identity.Seed()}
+			keys := s.TicketKeys
+			if keys == nil {
+				keys = &oacrypto.MemoryTicketKeys{}
+			}
+			s.tickets = &oacrypto.Tickets{Keys: keys}
 		}
 		s.byName = map[string]*Tool{}
 		for i := range s.Tools {
@@ -218,7 +255,7 @@ func (s *Server) setup() {
 			k := s.KEMs[kid]
 			d.Keys.KEM = append(d.Keys.KEM, Key{KID: kid, Alg: k.Public().Alg, Pub: k.Public().Encode()})
 		}
-		s.docBody, s.docErr = SignDocument(d, s.Identity, s.now())
+		s.docBody, s.docErr = SignDocumentRotated(d, s.Identity, s.PreviousIdentity, s.now())
 	})
 }
 
@@ -432,6 +469,11 @@ func checkMeta(req Request, header string) *Response {
 // MCP-Protocol-Version header ("" inside a sealed message, where only _meta counts).
 func (s *Server) handle(ctx context.Context, body []byte, sess *oacrypto.Session, agent, header string) *Response {
 	var req Request
+	// §4.6: a request two parsers could read differently (a key twice, an integer a double cannot hold, a lone
+	// surrogate) is refused before anything reads it
+	if err := oacrypto.CheckJSON(body); err != nil {
+		return rpcErr(nil, CodeParse, "parse error: "+err.Error())
+	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return rpcErr(nil, CodeParse, "parse error")
 	}
@@ -548,6 +590,9 @@ func (s *Server) sessionOpen(ctx context.Context, req Request) *Response {
 	if s.Agents == nil || (s.Sessions == nil && s.tickets == nil) {
 		return rpcErr(req.ID, CodeRefused, "sessions are off")
 	}
+	if ok, wait := s.shakes.allow(s.Limit, open.Agent, s.now()); !ok {
+		return tooMany(req.ID, wait) // §4.9: before any lookup or cryptography
+	}
 	a, err := s.Agents.Agent(ctx, open.Agent)
 	if err != nil {
 		return rpcErr(req.ID, CodeRefused, "unknown agent")
@@ -609,7 +654,7 @@ func (s *Server) call(ctx context.Context, req Request, sealed bool, agent strin
 				return ok(req.ID, Answer(Needs(ReasonSignin, "The sign-in is not valid any more; sign in again.", nil)))
 			}
 		} else if ref := refOf(id); ref != "" {
-			if strings.HasPrefix(ref, "r1.") && s.tickets != nil {
+			if strings.HasPrefix(ref, "r2.") && s.tickets != nil {
 				// §4.7.1: a sealed reference, the identity this business verified, opened with its own day key
 				raw, err := s.tickets.OpenRef(ref, agent, s.now())
 				var cl Claims
@@ -651,15 +696,38 @@ func (s *Server) call(ctx context.Context, req Request, sealed bool, agent strin
 	if t.Meta.Signin == "yes" && c.Identity == nil {
 		return ok(req.ID, Answer(Needs(ReasonSignin, "Sign in first.", nil)))
 	}
+	if t.Meta.MaxAge > 0 && c.Identity != nil && s.now().Unix()-c.Identity.IAT > int64(t.Meta.MaxAge) {
+		return ok(req.ID, Answer(Needs(ReasonSignin, "Sign in again for this step.", map[string]int{"maxAge": t.Meta.MaxAge})))
+	}
+	if t.Meta.Scope != "" && c.Identity != nil && len(c.Identity.Scope) > 0 && !slices.Contains(c.Identity.Scope, t.Meta.Scope) {
+		// §9.4: the person let this agent do less than this; the agent asks them, it never widens the scope itself
+		return ok(req.ID, Answer(Needs(ReasonScope, "The person has not allowed this step for this agent.", map[string]string{"scope": t.Meta.Scope})))
+	}
 	run := func() (*CallResult, error) { return t.Handle(ctx, c) }
 	var res *CallResult
 	var err error
-	if key := idempotencyKey(p.Meta); key != "" && sealed && s.full() {
+	key := idempotencyKey(p.Meta)
+	if key == "" && t.Meta.Key == "required" && sealed && s.full() {
+		// §13.2: a call that places an order, makes a payment link or changes an address is taken only with a key, so
+		// a retry after a lost answer can never do it twice
+		return rpcErr(req.ID, CodeIdempotencyRequired, "this tool is called only with an idempotency key")
+	}
+	replayed := false
+	if key != "" && sealed && s.full() {
 		// the same key is the same call: it runs once, and a retry gets the first answer (§13.2)
-		var conflict bool
-		res, conflict, err = s.results.once(ctx, agent+"\x00"+key, argsHash(p.Name, c.Args), s.now(), run)
-		if conflict {
+		var out keyedOutcome
+		res, out, err = s.keyedOnce(ctx, agent+"\x00"+key, argsHash(p.Name, c.Args), run)
+		switch out {
+		case keyedConflict:
 			return rpcErr(req.ID, CodeIdempotencyConflict, "this idempotency key was used with another request")
+		case keyedBusy:
+			if err == nil {
+				b := Refused(ReasonBusy, "The same request is still running; try again in a moment.")
+				b.Reason.RetryAfter = 2
+				return ok(req.ID, Answer(b))
+			}
+		case keyedReplayed:
+			replayed = true
 		}
 		if res != nil {
 			cp := *res // the kept result is shared; this answer's _meta is its own
@@ -685,6 +753,12 @@ func (s *Server) call(ctx context.Context, req Request, sealed bool, agent strin
 			res.Meta = map[string]json.RawMessage{}
 		}
 		res.Meta[MetaIdentity] = raw(identityRef{identityRefOut})
+	}
+	if replayed { // §13.2: the agent knows this answer is the first run's, given again
+		if res.Meta == nil {
+			res.Meta = map[string]json.RawMessage{}
+		}
+		res.Meta[MetaReplayed] = raw(true)
 	}
 	// a receipt for what the person said yes to: the business's signature over the request and its answer (§13.4)
 	if s.full() && sealed && t.Meta.Confirm == "yes" && res.StructuredContent != nil && res.StructuredContent.Status == StatusDone {

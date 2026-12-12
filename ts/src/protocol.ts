@@ -2,7 +2,7 @@
 // notices, and a business endpoint as a fetch handler (Request → Response), so it mounts in Hono, Bun.serve or
 // any runtime with the Fetch API. Same wire as the Go SDK's package oa.
 import { sha256 } from "@noble/hashes/sha2.js";
-import { canonicalOf, canonicalWithout } from "./canon.ts";
+import { canonicalOf, canonicalWithout, checkJSON } from "./canon.ts";
 import {
   acceptHello,
   acceptSession,
@@ -21,6 +21,8 @@ import {
   REPLAY_WINDOW_S,
   type StoredSession,
   Tickets,
+  MemoryTicketKeys,
+  type TicketKeys,
   unb64,
 } from "./crypto.ts";
 
@@ -33,6 +35,8 @@ export const WELL_KNOWN = "/.well-known/open-action.json";
 // DCP 1.0's fast path (spec §13), as the Go SDK's oa/fastpath.go: the hello, idempotency, pipelines, receipts, listen
 export const EXTENSION_DCP = "io.github.sefiddev/dcp";
 export const META_IDEMPOTENCY = "io.github.sefiddev/dcp-idempotency";
+/** Marks a result given again for a key that already ran (§13.2), as HTTP's Idempotent-Replayed. */
+export const META_REPLAYED = "io.github.sefiddev/dcp-replayed";
 export const META_RECEIPT = "io.github.sefiddev/dcp-receipt";
 export const IDEMPOTENCY_LIFE_S = 24 * 3600;
 export const MAX_PIPELINE = 16;
@@ -41,7 +45,7 @@ export const SEALED_TYPE = "application/oa-sealed";
 export const MAX_BODY = 1 << 20;
 const MAX_IDENTITY_S = 300;
 
-export const Code = { parse: -32700, invalidRequest: -32600, noMethod: -32601, invalidParams: -32602, internal: -32603, sessionNeeded: -32010, sessionUnknown: -32011, refused: -32012, headerMismatch: -32020, unsupportedVersion: -32022, identityUnknown: -32013, idempotencyConflict: -32014, earlyRefused: -32015 } as const;
+export const Code = { parse: -32700, invalidRequest: -32600, noMethod: -32601, invalidParams: -32602, internal: -32603, sessionNeeded: -32010, sessionUnknown: -32011, refused: -32012, headerMismatch: -32020, unsupportedVersion: -32022, identityUnknown: -32013, idempotencyConflict: -32014, earlyRefused: -32015, idempotencyRequired: -32016, tooMany: -32017 } as const;
 
 // MCP's own _meta keys (2026-07-28, basic/versioning): every request of MCP's methods carries the first two
 export const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
@@ -61,6 +65,10 @@ export interface Reason {
   lang?: string;
   field?: string;
   retryAfter?: number;
+  /** §7.1: a page of the business where the person can finish what the agent could not. */
+  continue?: string;
+  /** §7.1: whose move it is. */
+  severity?: "recoverable" | "requires_buyer_input" | "requires_buyer_review" | "unrecoverable";
 }
 export interface CachePolicy {
   mode: "none" | "ttl" | "until-changed";
@@ -85,6 +93,13 @@ export interface ToolMeta {
   read?: boolean;
   out?: string;
   lang?: string;
+  /** "required" for a tool that places an order, makes a payment link or changes an address: called only with an
+   *  idempotency key (§13.2). */
+  key?: "required";
+  /** §9.4: what the person must have allowed the agent for this tool; claims without a scope list allow everything. */
+  scope?: string;
+  /** §9.4: a sign-in younger than this many seconds for a step worth more. */
+  maxAge?: number;
 }
 export interface InputRequest {
   method: "elicitation/create";
@@ -102,7 +117,7 @@ export interface CallResult {
 
 export const done = (type: string, data: unknown, cache?: CachePolicy): Envelope => ({ oa: "1", status: "done", type, data, ...(cache ? { cache } : {}) });
 export const limited = (type: string, data: unknown, text: string): Envelope => ({ oa: "1", status: "done", type, data, reason: { code: "limited", text } });
-export const needs = (code: "signin" | "confirm" | "choice", text: string, data?: unknown): Envelope => ({ oa: "1", status: "needs", reason: { code, text }, ...(data === undefined ? {} : { data }) });
+export const needs = (code: "signin" | "confirm" | "choice" | "scope", text: string, data?: unknown): Envelope => ({ oa: "1", status: "needs", reason: { code, text }, ...(data === undefined ? {} : { data }) });
 export const refused = (code: string, text: string, extra: Partial<Reason> = {}): Envelope => ({ oa: "1", status: "refused", reason: { code, text, ...extra } });
 export const notModified = (): Envelope => ({ oa: "1", status: "done", notModified: true });
 
@@ -137,14 +152,42 @@ export interface DiscoveryDoc {
   keys: { sign: Key[]; kem?: Key[] };
   notices?: string;
   profiles?: string[];
+  /** §3.4: an agent's steps it can carry out with the person; a business's steps it may ask for. */
+  interventions?: string[];
   issued: string;
+  /** §3.3: the previous identity key vouching for the new first key, for at least 7 days after a key change. */
+  rotation?: { fromAlg: string; from: string; sig: string };
   sig?: string;
   [extra: string]: unknown;
 }
 
-export function signDocument(d: Omit<DiscoveryDoc, "openAction" | "issued" | "sig"> & { issued?: string }, id: Identity): DiscoveryDoc {
+/** §9.3: the longest a quote is honoured. */
+export const MAX_QUOTE_LIFE_S = 1800;
+
+/** §9.3, the agent's check of a quote: the business's signature by its document's (pinned) key, and not expired. */
+export function verifyQuote(doc: DiscoveryDoc, q: unknown): Record<string, unknown> {
+  const k = doc.keys.sign[0];
+  if (!k || !q || typeof q !== "object") throw new Error("dcp: quote refused");
+  const { sig, ...rest } = q as Record<string, unknown>;
+  PublicIdentity.parse(k.alg, k.pub).verify("quote", canonicalOf(rest), String(sig ?? ""));
+  if (!(Date.parse(String(rest.expires ?? "")) > Date.now())) throw new Error("dcp: quote expired");
+  return q as Record<string, unknown>;
+}
+
+/** §3.3: what the old key signs when it vouches for the new one. */
+export function rotationBytes(from: { alg: string; pub: string }, to: { alg: string; pub: string }, issued: string): string {
+  return canonicalOf({ fromAlg: from.alg, from: from.pub, toAlg: to.alg, to: to.pub, issued });
+}
+
+export function signDocument(d: Omit<DiscoveryDoc, "openAction" | "issued" | "sig"> & { issued?: string }, id: Identity, prev?: Identity): DiscoveryDoc {
   const doc = { ...d, openAction: "1", issued: d.issued ?? new Date().toISOString().replace(/\.\d+Z$/, "Z") } as DiscoveryDoc;
   delete doc.sig;
+  delete doc.rotation;
+  if (prev) {
+    const from = { alg: prev.public().alg, pub: prev.public().encode() },
+      to = { alg: id.public().alg, pub: id.public().encode() };
+    doc.rotation = { fromAlg: from.alg, from: from.pub, sig: prev.sign("rotation", rotationBytes(from, to, doc.issued)) };
+  }
   return { ...doc, sig: id.sign("discovery", canonicalOf(doc)) };
 }
 
@@ -153,7 +196,24 @@ export function verifyDocument(text: string, pinned?: PublicIdentity): Discovery
   if (d.openAction !== "1") throw new Error("open action: discovery version");
   const first = d.keys?.sign?.[0];
   if (!first) throw new Error("open action: document has no sign key");
-  (pinned ?? PublicIdentity.parse(first.alg, first.pub)).verify("discovery", canonicalWithout(d, "sig"), String(d.sig ?? ""));
+  const own = PublicIdentity.parse(first.alg, first.pub);
+  const signed = canonicalWithout(d, "sig");
+  if (!pinned || (pinned.alg === own.alg && pinned.encode() === own.encode())) own.verify("discovery", signed, String(d.sig ?? ""));
+  else {
+    let byPinned = true;
+    try {
+      pinned.verify("discovery", signed, String(d.sig ?? "")); // the rule before §3.3: the pinned key signed the new document
+    } catch {
+      byPinned = false;
+    }
+    if (!byPinned) {
+      // §3.3: signed by its own new key, and the pinned (old) key vouches for that key
+      own.verify("discovery", signed, String(d.sig ?? ""));
+      const r = d.rotation;
+      if (!r || r.fromAlg !== pinned.alg || r.from !== pinned.encode()) throw new Error("open action: the key changed and the pinned key does not vouch for the new one");
+      pinned.verify("rotation", rotationBytes({ alg: pinned.alg, pub: pinned.encode() }, { alg: first.alg, pub: first.pub }, d.issued), r.sig);
+    }
+  }
   if (!["required", "preferred", "none"].includes(d.pq)) throw new Error("open action: discovery pq");
   return d;
 }
@@ -172,6 +232,8 @@ export interface Claims {
   phone?: string;
   email?: string;
   via?: "business" | "messenger";
+  /** §9.4: what the person allowed this agent to do at this business; absent allows everything (v1). */
+  scope?: string[];
   iat: number;
   exp: number;
   aud: string;
@@ -285,6 +347,8 @@ export interface AgentInfo {
   pq: PQ;
   hybrid: boolean;
   notices?: string;
+  /** §3.4: the steps the agent's document says it can carry out with the person. */
+  interventions?: string[];
 }
 export interface Sessions {
   put(st: StoredSession, agent: string): Promise<void> | void;
@@ -309,8 +373,12 @@ export interface ServerOptions {
   pq?: PQ;
   notices?: string;
   profiles?: string[];
+  /** §3.4: the steps this business may ask an agent to carry out with the person (signed in its document). */
+  interventions?: string[];
   version?: string;
   identity: Identity;
+  /** §3.3: for at least 7 days after a key change, the old identity vouches for the new one in the document. */
+  previousIdentity?: Identity;
   signKid: string;
   kems: Record<string, KEMKey>;
   agents: (url: string) => Promise<AgentInfo | null> | AgentInfo | null;
@@ -319,6 +387,14 @@ export interface ServerOptions {
   /** Keep each session here even when its agent carries it as a ticket (§4.8), for a business that seals notices down
    *  its agents' own sessions; by default a ticketed session is kept nowhere. */
   keepSessions?: boolean;
+  /** §4.8: the random hourly ticket keys, shared by every instance of this business (one record an hour, never one per
+   *  agent); by default kept in this process. */
+  ticketKeys?: TicketKeys;
+  /** §13.2: keyed calls, shared by every instance so a retry that reaches another runs nothing twice; by default kept
+   *  in this process. */
+  kept?: Kept;
+  /** §4.9: handshakes allowed per agent and in all, per minute, before any cryptography (default 60 and 600). */
+  limit?: { perAgent?: number; total?: number };
   tools: Tool[];
   knowledge?: Knowledge;
   feed?: Feed;
@@ -361,7 +437,7 @@ export class OpenActionServer {
   private readonly tickets: Tickets | null;
   constructor(private readonly o: ServerOptions) {
     this.pq = o.pq ?? "preferred";
-    this.tickets = o.legacy === "draft" ? null : new Tickets(o.identity.seed());
+    this.tickets = o.legacy === "draft" ? null : new Tickets(o.ticketKeys ?? new MemoryTicketKeys());
     for (const t of o.tools) this.tools.set(t.name, t);
     const kem = Object.keys(o.kems)
       .sort()
@@ -375,10 +451,12 @@ export class OpenActionServer {
         keys: { sign: [{ kid: o.signKid, alg: o.identity.public().alg, pub: o.identity.public().encode() }], kem },
         ...(o.notices ? { notices: o.notices } : {}),
         ...(o.profiles ? { profiles: o.profiles } : {}),
+        ...(o.interventions?.length ? { interventions: o.interventions } : {}),
         // a business that speaks DCP 1.0 in full (§13) says so, signed with the rest; an agent uses §13 only then
         ...(o.legacy === "draft" ? {} : { dcp: "1" }),
       },
       o.identity,
+      o.previousIdentity,
     );
     this.docText = JSON.stringify(this.doc);
   }
@@ -425,7 +503,7 @@ export class OpenActionServer {
     // §4.8: the session the agent carries, opened with today's or yesterday's key; else the one kept here
     const tk = req.headers.get("oa-ticket");
     if (tk && this.tickets) {
-      const t = this.tickets.openTicket(tk);
+      const t = await this.tickets.openTicket(tk);
       if (t && t.st.id === sid) got = t;
     }
     if (!got) got = await this.o.sessions.get(sid);
@@ -455,6 +533,7 @@ export class OpenActionServer {
   private async handle(text: string, sess: Session | null, agent: string, header: string, path = "", box?: TicketBox): Promise<RPC> {
     let req: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
     try {
+      checkJSON(text); // §4.6: refused before anything reads it
       req = JSON.parse(text);
     } catch {
       return rpcErr(null, Code.parse, "parse error");
@@ -532,10 +611,41 @@ export class OpenActionServer {
     }
   }
 
+  /** §9.3: a quote out of the business's terms: "expires" (at most 30 minutes ahead), then "mac" and "sig". */
+  /** §3.4: whether the calling agent's own document lists an intervention; ask for a step only when it does. */
+  async agentCan(agent: string, what: string): Promise<boolean> {
+    if (!agent) return false;
+    const a = await this.o.agents(agent);
+    return !!a?.interventions?.includes(what);
+  }
+
+  async sealQuote(q: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.tickets) throw new Error("dcp: quotes need tickets (§4.8)");
+    const now = Math.floor(Date.now() / 1000);
+    const out: Record<string, unknown> = { ...q };
+    delete out.sig;
+    delete out.mac;
+    const max = now + MAX_QUOTE_LIFE_S;
+    const exp = Date.parse(String(out.expires ?? "")) / 1000;
+    if (!(exp > 0) || exp > max) out.expires = new Date(max * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+    out.mac = await this.tickets.quoteMAC(canonicalOf(out), now);
+    out.sig = this.o.identity.sign("quote", canonicalOf(out));
+    return out;
+  }
+
+  /** §9.3: a quote this business issued, checked by its MAC (this hour or the last) and its expiry; null otherwise. */
+  async openQuote(q: unknown): Promise<Record<string, unknown> | null> {
+    if (!this.tickets || !q || typeof q !== "object") return null;
+    const { mac, sig: _sig, ...rest } = q as Record<string, unknown>;
+    if (typeof mac !== "string" || !(await this.tickets.checkQuoteMAC(canonicalOf(rest), mac))) return null;
+    const exp = Date.parse(String(rest.expires ?? ""));
+    return exp > Date.now() ? (q as Record<string, unknown>) : null;
+  }
+
   /** §4.8: the session to its agent as a ticket when it asked for one; kept here too with keepSessions, or when it did not. */
   private async keepSession(session: Session, agent: string, box?: TicketBox): Promise<void> {
     if (box?.want && this.tickets) {
-      box.out = this.tickets.sealTicket(session.store(), agent);
+      box.out = await this.tickets.sealTicket(session.store(), agent);
       if (!this.o.keepSessions) return;
     }
     await this.o.sessions.put(session.store(), agent);
@@ -569,6 +679,8 @@ export class OpenActionServer {
   private async sessionOpen(id: unknown, open: OpenRequest, box?: TicketBox): Promise<RPC> {
     const kem = this.o.kems[open.kid];
     if (!kem) return rpcErr(id, Code.refused, "unknown kid");
+    const wait = this.shakes.allow(String(open.agent ?? ""), this.o.limit);
+    if (wait) return { jsonrpc: "2.0", id, error: { code: Code.tooMany, message: "too many handshakes; try again later", data: { retryAfter: wait } } } as RPC; // §4.9
     const a = await this.o.agents(String(open.agent ?? ""));
     if (!a) return rpcErr(id, Code.refused, "unknown agent");
     try {
@@ -606,7 +718,7 @@ export class OpenActionServer {
       const ref = this.full && this.tickets && idv && typeof idv.ref === "string" && Object.keys(idv).length === 1 ? (idv.ref as string) : "";
       if (ref) {
         // §4.7.1 with §4.8: the identity this business verified, sealed for this agent; nothing kept here
-        const cj = ref.startsWith("r1.") ? this.tickets!.openRef(ref, agent) : null;
+        const cj = ref.startsWith("r2.") ? await this.tickets!.openRef(ref, agent) : null;
         const held = cj ? (JSON.parse(cj) as Claims) : null;
         if (!held || held.exp <= Math.floor(Date.now() / 1000)) return rpcErr(id, Code.identityUnknown, "identity reference unknown; send the identity");
         call.identity = held;
@@ -618,11 +730,18 @@ export class OpenActionServer {
         }
         if (this.full && this.tickets) {
           const { sig: _sig, ...cl } = call.identity;
-          refOut = this.tickets.sealRef(agent, JSON.stringify(cl), cl.exp);
+          refOut = await this.tickets.sealRef(agent, JSON.stringify(cl), cl.exp);
         }
       }
     }
     if (t.meta.signin === "yes" && !call.identity) return ok(id, answer(needs("signin", "Sign in first.")));
+    if (t.meta.maxAge && call.identity && Math.floor(Date.now() / 1000) - call.identity.iat > t.meta.maxAge) {
+      return ok(id, answer(needs("signin", "Sign in again for this step.", { maxAge: t.meta.maxAge })));
+    }
+    if (t.meta.scope && call.identity?.scope?.length && !call.identity.scope.includes(t.meta.scope)) {
+      // §9.4: the person let this agent do less than this; the agent asks them, never widens the scope itself
+      return ok(id, answer(needs("scope", "The person has not allowed this step for this agent.", { scope: t.meta.scope })));
+    }
     const run = async (): Promise<CallResult> => {
       try {
         const r = await t.handle(call);
@@ -634,16 +753,24 @@ export class OpenActionServer {
     };
     let res: CallResult;
     const key = idempotencyKey(meta);
+    // §13.2: a call that places an order, makes a payment link or changes an address is taken only with a key
+    if (!key && t.meta.key === "required" && sealed && this.full) return rpcErr(id, Code.idempotencyRequired, "this tool is called only with an idempotency key");
+    let replayed = false;
     try {
       if (key && sealed && this.full) {
         // the same key is the same call: it runs once, and a retry gets the first answer (§13.2)
-        const kept = await this.results.once(agent + "\0" + key, argsHash(t.name, call.args), run);
+        const kept = await keyedOnce(this.o.kept ?? this.memKept, agent + "\0" + key, argsHash(t.name, call.args), run, (e) => this.log("error", "open action: idempotency store", { err: String(e) }));
         if (kept === "conflict") return rpcErr(id, Code.idempotencyConflict, "this idempotency key was used with another request");
-        res = { ...kept, _meta: undefined };
+        if (kept === "busy") res = answer(refused("busy", "The same request is still running; try again in a moment.", { retryAfter: 2 }));
+        else {
+          res = { ...kept.res, _meta: undefined };
+          replayed = kept.replayed;
+        }
       } else res = await run();
     } catch {
       res = answer(refused("busy", "The shop did not answer; try again in a moment.", { retryAfter: 5 }));
     }
+    if (replayed) res = { ...res, _meta: { ...(res._meta ?? {}), [META_REPLAYED]: true } };
     // a receipt for what the person said yes to: the business's signature over the request and its answer (§13.4)
     if (this.full && sealed && t.meta.confirm === "yes" && res.structuredContent?.status === "done") {
       const time = Math.floor(Date.now() / 1000);
@@ -670,7 +797,8 @@ export class OpenActionServer {
     return x;
   }
 
-  private results = new KeptResults();
+  private memKept = new MemoryKept();
+  private shakes = new Handshakes();
 
   /** dcp/hello (§13.1): one round trip to a session, the first call inside it. */
   private async hello(id: unknown, p: Record<string, unknown>, path: string, box?: TicketBox): Promise<RPC> {
@@ -678,6 +806,8 @@ export class OpenActionServer {
     if (!h || typeof h !== "object") return rpcErr(id, Code.invalidParams, "bad dcp/hello");
     const kem = this.o.kems[String(h.kid ?? "")];
     if (!kem) return rpcErr(id, Code.refused, "unknown kid");
+    const waitH = this.shakes.allow(String(h.agent ?? ""), this.o.limit);
+    if (waitH) return { jsonrpc: "2.0", id, error: { code: Code.tooMany, message: "too many handshakes; try again later", data: { retryAfter: waitH } } } as RPC; // §4.9
     const a = await this.o.agents(String(h.agent ?? ""));
     if (!a) return rpcErr(id, Code.refused, "unknown agent");
     let accepted: ReturnType<typeof acceptHello>;
@@ -844,32 +974,79 @@ export function receiptBytes(agent: string, business: string, tool: string, args
   return new TextEncoder().encode(canonicalOf({ agent, business, tool, arguments: args ?? {}, result, time }));
 }
 
-/** The results of keyed calls, a day each: a key runs once, a key with another request is a conflict. */
-class KeptResults {
-  private m = new Map<string, { hash: string; until: number; done: Promise<CallResult | null> }>();
-  async once(key: string, hash: string, run: () => Promise<CallResult>): Promise<CallResult | "conflict"> {
+/** §13.2: where a business keeps its keyed calls, shared by its instances. `claim` marks a key as running with the
+ *  request's hash unless the key is known (atomically: Redis SET NX); `get` reads it (result null while it runs);
+ *  `put` keeps a finished result; `drop` forgets a run that failed (a failure is never kept). A store that fails makes
+ *  the call busy: it is never run without its key. */
+export interface Kept {
+  claim(key: string, hash: string, ttlS: number): Promise<boolean> | boolean;
+  get(key: string): Promise<{ hash: string; result: string | null } | null> | { hash: string; result: string | null } | null;
+  put(key: string, hash: string, result: string, ttlS: number): Promise<void> | void;
+  drop(key: string): Promise<void> | void;
+}
+
+/** Keyed calls in this process: one instance. */
+export class MemoryKept implements Kept {
+  private m = new Map<string, { hash: string; result: string | null; until: number }>();
+  claim(key: string, hash: string, ttlS: number): boolean {
     const now = Date.now();
     const k = this.m.get(key);
-    if (k && k.until > now) {
-      const res = await k.done;
-      if (k.hash !== hash) return "conflict";
-      if (res) return res;
-      // the first run failed: this one is the first again
-    }
+    if (k && k.until > now) return false;
     if (this.m.size > 200_000) for (const [id, v] of this.m) if (v.until <= now) this.m.delete(id);
-    let finish!: (r: CallResult | null) => void;
-    const entry = { hash, until: now + IDEMPOTENCY_LIFE_S * 1000, done: new Promise<CallResult | null>((r) => (finish = r)) };
-    this.m.set(key, entry);
+    this.m.set(key, { hash, result: null, until: now + ttlS * 1000 });
+    return true;
+  }
+  get(key: string): { hash: string; result: string | null } | null {
+    const k = this.m.get(key);
+    return k && k.until > Date.now() ? { hash: k.hash, result: k.result } : null;
+  }
+  put(key: string, hash: string, result: string, ttlS: number): void {
+    this.m.set(key, { hash, result, until: Date.now() + ttlS * 1000 });
+  }
+  drop(key: string): void {
+    this.m.delete(key);
+  }
+}
+
+/** A keyed call: run once; the same key with another request is a conflict; a retry while the first run goes waits up
+ *  to 3 s, then is busy; a failed run is forgotten (the next one runs); a store that fails is busy (fail closed). */
+async function keyedOnce(kept: Kept, key: string, hash: string, run: () => Promise<CallResult>, log: (e: unknown) => void): Promise<{ res: CallResult; replayed: boolean } | "conflict" | "busy"> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let claimed: boolean;
     try {
-      const res = await run();
-      finish(res);
-      return res;
+      claimed = await kept.claim(key, hash, IDEMPOTENCY_LIFE_S);
     } catch (e) {
-      this.m.delete(key);
-      finish(null);
-      throw e;
+      log(e);
+      return "busy";
+    }
+    if (claimed) {
+      let res: CallResult;
+      try {
+        res = await run();
+      } catch (e) {
+        await Promise.resolve(kept.drop(key)).catch(() => undefined);
+        throw e;
+      }
+      await Promise.resolve(kept.put(key, hash, JSON.stringify(res), IDEMPOTENCY_LIFE_S)).catch(log);
+      return { res, replayed: false };
+    }
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      let k: { hash: string; result: string | null } | null;
+      try {
+        k = await kept.get(key);
+      } catch (e) {
+        log(e);
+        return "busy";
+      }
+      if (!k) break; // the first run failed and was forgotten: claim it again
+      if (k.hash !== hash) return "conflict";
+      if (k.result !== null) return { res: JSON.parse(k.result) as CallResult, replayed: true };
+      if (Date.now() >= deadline) return "busy";
+      await new Promise((r) => setTimeout(r, 25));
     }
   }
+  return "busy";
 }
 
 /** A JSON Pointer (RFC 6901) in a decoded JSON value. */
@@ -954,5 +1131,28 @@ class Listeners {
       calls = grab();
     }
     return calls;
+  }
+}
+
+/** §4.9: handshakes this minute, per agent and in all; allow() gives 0, or the seconds to wait. */
+class Handshakes {
+  private window = 0;
+  private total = 0;
+  private per = new Map<string, number>();
+  allow(agent: string, l: { perAgent?: number; total?: number } = {}): number {
+    const now = Math.floor(Date.now() / 1000);
+    const w = Math.floor(now / 60);
+    if (w !== this.window) {
+      this.window = w;
+      this.total = 0;
+      this.per = new Map();
+    }
+    const wait = 60 - (now % 60);
+    const per = l.perAgent ?? 60,
+      total = l.total ?? 600;
+    if ((total > 0 && this.total >= total) || (per > 0 && (this.per.get(agent) ?? 0) >= per) || this.per.size > 100_000) return wait;
+    this.total++;
+    this.per.set(agent, (this.per.get(agent) ?? 0) + 1);
+    return 0;
   }
 }

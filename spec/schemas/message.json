@@ -1,0 +1,11 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/message.json", "title": "message@1",
+ "type": "object", "required": ["type", "text"],
+ "properties": {
+  "type": {"enum": ["info", "warning", "error"]},
+  "code": {"type": "string"},
+  "text": {"type": "string", "minLength": 1},
+  "severity": {"enum": ["recoverable", "requires_buyer_input", "requires_buyer_review", "unrecoverable"]},
+  "presentation": {"enum": ["notice", "disclosure"]},
+  "path": {"type": "string", "pattern": "^\\$"},
+  "url": {"type": "string", "pattern": "^https://"}
+ }}

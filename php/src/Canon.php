@@ -10,9 +10,73 @@ namespace SefidDev\OpenAction;
 
 final class Canon
 {
+    /**
+     * §4.6 (I-JSON, RFC 7493): throws on JSON two correct parsers could read differently: a key twice in one object, an
+     * integer whose double does not print back as the same digits (9007199254740993), an unpaired UTF-16 surrogate
+     * escape. One pass, no decoding: it runs on every request. Text that is not JSON at all is left to json_decode.
+     */
+    public static function check($json)
+    {
+        $json = (string) $json;
+        $n = strlen($json);
+        $stack = array();
+        for ($i = 0; $i < $n; $i++) {
+            $c = $json[$i];
+            if ($c === '{') { $stack[] = array(true, true, array()); }
+            elseif ($c === '[') { $stack[] = array(false, false, array()); }
+            elseif ($c === '}' || $c === ']') { array_pop($stack); }
+            elseif ($c === ',') { $t = count($stack) - 1; if ($t >= 0 && $stack[$t][0]) $stack[$t][1] = true; }
+            elseif ($c === '"') {
+                $esc = false;
+                for ($j = $i + 1; $j < $n; $j++) {
+                    $d = $json[$j];
+                    if ($d === '"') break;
+                    if ($d === '\\') {
+                        $esc = true;
+                        if (($json[$j + 1] ?? '') === 'u') {
+                            $u = hexdec(substr($json, $j + 2, 4));
+                            if ($u >= 0xD800 && $u <= 0xDBFF) {
+                                $lo = (($json[$j + 6] ?? '') === '\\' && ($json[$j + 7] ?? '') === 'u') ? hexdec(substr($json, $j + 8, 4)) : -1;
+                                if ($lo < 0xDC00 || $lo > 0xDFFF) throw new \InvalidArgumentException('dcp: an unpaired UTF-16 surrogate in a JSON string');
+                                $j += 11;
+                                continue;
+                            }
+                            if ($u >= 0xDC00 && $u <= 0xDFFF) throw new \InvalidArgumentException('dcp: an unpaired UTF-16 surrogate in a JSON string');
+                            $j += 5;
+                            continue;
+                        }
+                        $j++;
+                    }
+                }
+                if ($j >= $n) return; // no closing quote: json_decode refuses it
+                $t = count($stack) - 1;
+                if ($t >= 0 && $stack[$t][0] && $stack[$t][1]) {
+                    $key = substr($json, $i + 1, $j - $i - 1);
+                    if ($esc) { $k = json_decode(substr($json, $i, $j - $i + 1)); if (!is_string($k)) return; $key = $k; }
+                    if (isset($stack[$t][2][$key])) throw new \InvalidArgumentException('dcp: a key twice in one JSON object: ' . $key);
+                    $stack[$t][2][$key] = true;
+                    $stack[$t][1] = false;
+                }
+                $i = $j;
+            } elseif ($c === '-' || ($c >= '0' && $c <= '9')) {
+                $j = $i;
+                while ($j < $n && strpos('+-0123456789.eE', $json[$j]) !== false) $j++;
+                if ($j - $i >= 16) {
+                    $num = substr($json, $i, $j - $i);
+                    if (strpbrk($num, '.eE') === false) {
+                        $digits = ltrim(ltrim($num, '-'), '0');
+                        if (strlen($digits) >= 16 && self::number((float) $digits) !== $digits) throw new \InvalidArgumentException('dcp: an integer a double cannot hold exactly: ' . $num);
+                    }
+                }
+                $i = $j - 1;
+            }
+        }
+    }
+
     /** The canonical form of JSON text. */
     public static function text($json)
     {
+        self::check($json);
         $v = json_decode($json, false);
         if ($v === null && trim($json) !== 'null') {
             throw new \InvalidArgumentException('open action: not JSON');
@@ -23,6 +87,7 @@ final class Canon
     /** The canonical form of a JSON object without one top-level field: what a signature field signs. */
     public static function without($json, $field)
     {
+        self::check($json);
         $v = json_decode($json, false);
         if (!($v instanceof \stdClass)) {
             throw new \InvalidArgumentException('open action: not a JSON object');

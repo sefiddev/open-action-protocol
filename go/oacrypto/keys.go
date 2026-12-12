@@ -30,6 +30,8 @@ const (
 	PurposeSession   = "session"
 	PurposeIdentity  = "identity"
 	PurposeNotice    = "notice"
+	PurposeRotation  = "rotation" // the old key vouching for the new one (spec §3.3)
+	PurposeQuote     = "quote"    // the terms a business will charge (spec §9.3)
 )
 
 var b64 = base64.RawURLEncoding

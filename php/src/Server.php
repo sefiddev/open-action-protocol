@@ -38,6 +38,9 @@ final class Protocol
     const E_IDENTITY_UNKNOWN = -32013;
     const E_IDEMPOTENCY_CONFLICT = -32014;
     const E_EARLY_REFUSED = -32015;
+    const E_IDEMPOTENCY_REQUIRED = -32016;
+    const E_TOO_MANY = -32017;
+    const META_REPLAYED = 'io.github.sefiddev/dcp-replayed';
     const IDEMPOTENCY_LIFE = 86400;
     const MAX_PIPELINE = 16;
 
@@ -95,14 +98,28 @@ final class Protocol
         return json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     }
 
-    /** Signs a discovery document (sig over its canonical form without sig) and gives the published text. */
-    public static function signDocument(array $doc, Identity $id, $now = null)
+    /**
+     * Signs a discovery document (sig over its canonical form without sig) and gives the published text. After a key
+     * change, $prev (the identity before $id) vouches for the new key, for at least 7 days (§3.3).
+     */
+    public static function signDocument(array $doc, Identity $id, $now = null, $prev = null)
     {
-        unset($doc['sig']);
+        unset($doc['sig'], $doc['rotation']);
         $doc['openAction'] = '1';
         if (empty($doc['issued'])) $doc['issued'] = gmdate('Y-m-d\TH:i:s\Z', $now === null ? time() : $now);
+        if ($prev instanceof Identity) {
+            $from = $prev->publicKey();
+            $to = $id->publicKey();
+            $doc['rotation'] = array('fromAlg' => $from->alg, 'from' => $from->encode(), 'sig' => $prev->sign('rotation', self::rotationBytes($from->alg, $from->encode(), $to->alg, $to->encode(), $doc['issued'])));
+        }
         $doc['sig'] = $id->sign('discovery', Canon::text(self::jsonText($doc)));
         return self::jsonText($doc);
+    }
+
+    /** §3.3: what the old key signs when it vouches for the new one. */
+    public static function rotationBytes($fromAlg, $from, $toAlg, $to, $issued)
+    {
+        return Canon::of((object) array('fromAlg' => (string) $fromAlg, 'from' => (string) $from, 'toAlg' => (string) $toAlg, 'to' => (string) $to, 'issued' => (string) $issued));
     }
 
     /** Reads a discovery document and checks its signature with its own first key, or the pinned one. */
@@ -111,8 +128,26 @@ final class Protocol
         $d = json_decode($text, true);
         if (!is_array($d) || ($d['openAction'] ?? '') !== '1' || empty($d['keys']['sign'][0])) throw new OAError('open', 'bad discovery document');
         $k = $d['keys']['sign'][0];
-        $key = $pinned ?: PublicIdentity::parse((string) $k['alg'], (string) $k['pub']);
-        $key->verify('discovery', Canon::without($text, 'sig'), (string) ($d['sig'] ?? ''));
+        $own = PublicIdentity::parse((string) $k['alg'], (string) $k['pub']);
+        $signed = Canon::without($text, 'sig');
+        $sig = (string) ($d['sig'] ?? '');
+        if (!$pinned || ($pinned->alg === $own->alg && $pinned->encode() === $own->encode())) {
+            $own->verify('discovery', $signed, $sig);
+        } else {
+            $byPinned = true;
+            try {
+                $pinned->verify('discovery', $signed, $sig); // the rule before §3.3: the pinned key signed the new document
+            } catch (\Throwable $e) {
+                $byPinned = false;
+            }
+            if (!$byPinned) {
+                // §3.3: signed by its own new key, and the pinned (old) key vouches for that key
+                $own->verify('discovery', $signed, $sig);
+                $r = $d['rotation'] ?? null;
+                if (!is_array($r) || ($r['fromAlg'] ?? '') !== $pinned->alg || ($r['from'] ?? '') !== $pinned->encode()) throw new OAError('open', 'the key changed and the pinned key does not vouch for the new one');
+                $pinned->verify('rotation', self::rotationBytes($pinned->alg, $pinned->encode(), (string) $k['alg'], (string) $k['pub'], (string) ($d['issued'] ?? '')), (string) ($r['sig'] ?? ''));
+            }
+        }
         if (!in_array($d['pq'] ?? '', array('required', 'preferred', 'none'), true)) throw new OAError('open', 'bad pq');
         return $d;
     }
@@ -163,14 +198,21 @@ final class Server
      * read with one argument and written with three; a WordPress transient), ids (the same shape: a verified
      * identity held by its reference until it expires, §4.7.1; without it every call's identity is verified), docCache
      * (callable key, callable make => string: keeps the signed document between requests, so it is signed once and its
-     * ETag stays the same; a WordPress transient, APCu, a file).
+     * ETag stays the same; a WordPress transient, APCu, a file), ticketKeys (TicketKeys: the hourly ticket keys every
+     * worker shares, §4.8; without it no tickets), claim (callable key, hash = null, ttl = 0: marks a keyed call as
+     * running, atomically, and gives true, or false when another request holds it; with a null hash it lets go of a
+     * run that failed; an INSERT IGNORE row, a file opened with "x"; without it two copies of one keyed call that
+     * arrive at the same moment can both run, §13.2), handshakeLimit (callable agent => 0, or the seconds it must wait:
+     * counts handshakes per agent and in all, per minute, and is asked before any cryptography, §4.9).
      */
     public function __construct(array $o)
     {
         $this->o = $o;
         $this->pq = $o['pq'] ?? 'preferred';
         foreach ($o['tools'] as $t) $this->tools[$t['name']] = $t;
-        if (($o['legacy'] ?? '') !== 'draft' && isset($o['identity'])) $this->tickets = new Tickets($o['identity']->seed());
+        // §4.8: tickets need a store for the hourly keys that every PHP worker shares (WordPress options, a directory of
+        // the site's own); without one the business keeps sessions as before
+        if (($o['legacy'] ?? '') !== 'draft' && isset($o['identity']) && ($o['ticketKeys'] ?? null) instanceof TicketKeys) $this->tickets = new Tickets($o['ticketKeys']);
     }
 
     /** The signed discovery document to serve at /.well-known/open-action.json (made once per request lifetime). */
@@ -186,10 +228,12 @@ final class Server
                 'keys' => array('sign' => array(array('kid' => $this->o['signKid'], 'alg' => $pub->alg, 'pub' => $pub->encode())), 'kem' => $kem));
             if (!empty($this->o['notices'])) $doc['notices'] = $this->o['notices'];
             if (!empty($this->o['profiles'])) $doc['profiles'] = $this->o['profiles'];
+            if (!empty($this->o['interventions'])) $doc['interventions'] = array_values($this->o['interventions']); // §3.4
             // a business that speaks DCP 1.0's fast path (§13) says so, signed with the rest; an agent uses it only then
             if ($this->full()) $doc['dcp'] = '1';
             $identity = $this->o['identity'];
-            $make = function () use ($doc, $identity) { return Protocol::signDocument($doc, $identity); };
+            $prev = $this->o['previousIdentity'] ?? null; // §3.3: the old identity vouches for this one after a key change
+            $make = function () use ($doc, $identity, $prev) { return Protocol::signDocument($doc, $identity, null, $prev); };
             // the same inputs give the same key, so a new key or endpoint signs a new document at once
             $this->docText = isset($this->o['docCache']) ? (string) call_user_func($this->o['docCache'], 'oa-doc-' . substr(hash('sha256', Protocol::jsonText($doc)), 0, 32), $make) : $make();
         }
@@ -332,6 +376,11 @@ final class Server
 
     private function dispatch($text, $sess, $agent, $header, $path = '')
     {
+        try {
+            Canon::check($text); // §4.6: refused before anything reads it
+        } catch (\InvalidArgumentException $e) {
+            return self::err(null, Protocol::E_PARSE, 'parse error');
+        }
         $req = json_decode($text, true);
         if (!is_array($req)) return self::err(null, Protocol::E_PARSE, 'parse error');
         $id = $req['id'] ?? null;
@@ -393,6 +442,7 @@ final class Server
         $req = json_decode($raw, true);
         $kem = $this->o['kems'][(string) ($req['kid'] ?? '')] ?? null;
         if (!$kem) return self::err($id, Protocol::E_REFUSED, 'unknown kid');
+        if (($wait = $this->limited((string) ($req['agent'] ?? ''))) > 0) return self::tooMany($id, $wait); // §4.9
         $a = call_user_func($this->o['agents'], (string) ($req['agent'] ?? ''));
         if (!$a) return self::err($id, Protocol::E_REFUSED, 'unknown agent');
         try {
@@ -428,7 +478,7 @@ final class Server
             $sealedRefs = $this->full() && $this->tickets !== null;
             if (is_object($idv) && isset($idv->ref) && count(get_object_vars($idv)) === 1 && ($sealedRefs || $ids)) {
                 $ref = (string) $idv->ref;
-                if ($sealedRefs && strpos($ref, 'r1.') === 0) {
+                if ($sealedRefs && strpos($ref, 'r2.') === 0) {
                     // §4.7.1 with §4.8: the identity this business verified, sealed for this agent; nothing kept here
                     $cj = $this->tickets->openRef($ref, $agent);
                     $held = $cj === null ? null : json_decode($cj, true);
@@ -461,6 +511,16 @@ final class Server
             }
         }
         if (($t['meta']['signin'] ?? '') === 'yes' && !$call['identity']) return self::ok($id, Protocol::answer(Protocol::needs('signin', 'Sign in first.')));
+        $maxAge = (int) ($t['meta']['maxAge'] ?? 0);
+        if ($maxAge > 0 && is_array($call['identity']) && time() - (int) ($call['identity']['iat'] ?? 0) > $maxAge) {
+            return self::ok($id, Protocol::answer(Protocol::needs('signin', 'Sign in again for this step.', array('maxAge' => $maxAge))));
+        }
+        $scope = (string) ($t['meta']['scope'] ?? '');
+        $allowed = is_array($call['identity']) && isset($call['identity']['scope']) && is_array($call['identity']['scope']) ? $call['identity']['scope'] : array();
+        if ($scope !== '' && $allowed && !in_array($scope, $allowed, true)) {
+            // §9.4: the person let this agent do less than this; the agent asks them, it never widens the scope itself
+            return self::ok($id, Protocol::answer(Protocol::needs('scope', 'The person has not allowed this step for this agent.', array('scope' => $scope))));
+        }
         // the arguments exactly as sent: an idempotency key and a receipt are over them, not over PHP's arrays
         $sent = json_decode($text, false);
         $argsJson = Protocol::jsonText(isset($sent->params->arguments) ? $sent->params->arguments : new \stdClass());
@@ -469,11 +529,26 @@ final class Server
         $keyed = $key !== '' && $sealed && $this->full();
         $hash = hash('sha256', $t['name'] . "\0" . Canon::text($argsJson));
         $store = $agent . "\0" . $key;
-        if ($keyed && ($was = $this->kept($store)) !== null) {
+        // §13.2: a call that places an order, makes a payment link or changes an address is taken only with a key
+        if ($key === '' && !$this->chainKeyed && ($t['meta']['key'] ?? '') === 'required' && $sealed && $this->full()) return self::err($id, Protocol::E_IDEMPOTENCY_REQUIRED, 'this tool is called only with an idempotency key');
+        $replayed = false;
+        $was = $keyed ? $this->kept($store) : null;
+        if ($keyed && $was === null && isset($this->o['claim']) && call_user_func($this->o['claim'], $store, $hash, 120) !== true) {
+            // the same key is running in another request right now: wait a little for its answer, then say busy
+            for ($i = 0; $i < 60 && ($was = $this->kept($store)) === null; $i++) usleep(50000);
+            if ($was === null) {
+                $busy = Protocol::answer(Protocol::refused('busy', 'The same request is still running; try again in a moment.', null, array('retryAfter' => 2)));
+                $busy['resultType'] = 'complete';
+                if ($this->full() && $sealed) $busy['content'] = array();
+                return self::ok($id, $busy);
+            }
+        }
+        if ($keyed && $was !== null) {
             // the same key is the same call: it ran once, and a retry gets the first answer (§13.2)
             if (($was['hash'] ?? '') !== $hash) return self::err($id, Protocol::E_IDEMPOTENCY_CONFLICT, 'this idempotency key was used with another request');
             $res = $was['res'];
             unset($res['_meta']);
+            $replayed = true;
         } else {
             $failed = false;
             try {
@@ -484,6 +559,11 @@ final class Server
                 $res = Protocol::answer(Protocol::refused('busy', 'The shop did not answer; try again in a moment.', null, array('retryAfter' => 5)));
             }
             if ($keyed && !$failed) $this->kept($store, array('hash' => $hash, 'res' => $res), Protocol::IDEMPOTENCY_LIFE);
+            if ($keyed && $failed && isset($this->o['claim'])) call_user_func($this->o['claim'], $store, null); // a failure is never kept
+        }
+        if ($replayed) {
+            if (!isset($res['_meta']) || !is_array($res['_meta'])) $res['_meta'] = array();
+            $res['_meta'][Protocol::META_REPLAYED] = true;
         }
         if (!isset($res['resultType'])) $res['resultType'] = 'complete';
         // a receipt for what the person said yes to: the business's signature over the request and its answer (§13.4)
@@ -536,6 +616,55 @@ final class Server
 
     /** A keyed call's kept result: read with one argument, written with three (the kept option, or this request's memory). */
     private $keptHere = array();
+    private $chainKeyed = false;
+
+    /** A PHP array as the JSON value it is sent as (objects as stdClass), for canonical bytes. */
+    private static function asJson(array $v)
+    {
+        return json_decode(json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), false);
+    }
+
+    /** §3.4: whether the calling agent's own document lists an intervention; ask for a step only when it does. */
+    public function agentCan($agent, $what) {
+        if ((string) $agent === '') return false;
+        $a = call_user_func($this->o['agents'], (string) $agent);
+        return is_array($a) && isset($a['interventions']) && in_array($what, (array) $a['interventions'], true);
+    }
+
+    /** §9.3: a quote out of the business's terms: expires (at most 30 minutes ahead), then mac and sig. */
+    public function sealQuote(array $q)
+    {
+        if ($this->tickets === null) throw new \RuntimeException('dcp: quotes need tickets (§4.8)');
+        unset($q['sig'], $q['mac']);
+        $now = time();
+        $exp = isset($q['expires']) ? strtotime((string) $q['expires']) : false;
+        if ($exp === false || $exp > $now + 1800) $q['expires'] = gmdate('Y-m-d\TH:i:s\Z', $now + 1800);
+        $q['mac'] = $this->tickets->quoteMac(Canon::of(self::asJson($q)), $now);
+        $q['sig'] = $this->o['identity']->sign('quote', Canon::of(self::asJson($q)));
+        return $q;
+    }
+
+    /** §9.3: a quote this business issued, checked by its mac (this hour or the last) and its expiry; null otherwise. */
+    public function openQuote($q)
+    {
+        if ($this->tickets === null || !is_array($q) || !is_string($q['mac'] ?? null)) return null;
+        $rest = $q;
+        unset($rest['mac'], $rest['sig']);
+        if (!$this->tickets->checkQuoteMac(Canon::of(self::asJson($rest)), $q['mac'])) return null;
+        $exp = strtotime((string) ($q['expires'] ?? ''));
+        return ($exp !== false && $exp > time()) ? $q : null;
+    }
+
+    /** §4.9: the seconds an agent must wait before another handshake (the handshakeLimit option), or 0. */
+    private function limited($agent)
+    {
+        return isset($this->o['handshakeLimit']) ? (int) call_user_func($this->o['handshakeLimit'], (string) $agent) : 0;
+    }
+
+    private static function tooMany($id, $wait)
+    {
+        return array('jsonrpc' => '2.0', 'id' => $id, 'error' => array('code' => Protocol::E_TOO_MANY, 'message' => 'too many handshakes; try again later', 'data' => array('retryAfter' => (int) $wait)));
+    }
     private function kept($key, $value = null, $ttl = 0)
     {
         if (isset($this->o['kept'])) return $value === null ? call_user_func($this->o['kept'], $key) : call_user_func($this->o['kept'], $key, $value, $ttl);
@@ -554,6 +683,7 @@ final class Server
         $kem = $this->o['kems'][(string) ($h['kid'] ?? '')] ?? null;
         if (!$kem) return self::err($id, Protocol::E_REFUSED, 'unknown kid');
         $agent = (string) ($h['agent'] ?? '');
+        if (($wait = $this->limited($agent)) > 0) return self::tooMany($id, $wait); // §4.9
         $a = call_user_func($this->o['agents'], $agent);
         if (!$a) return self::err($id, Protocol::E_REFUSED, 'unknown agent');
         try {
@@ -635,7 +765,9 @@ final class Server
             } else {
                 $stepText = Protocol::jsonText((object) array('jsonrpc' => '2.0', 'id' => $id, 'method' => 'tools/call', 'params' => (object) array('name' => $name, 'arguments' => $args, '_meta' => $m)));
                 $step = json_decode($stepText, true);
+                $this->chainKeyed = $pkey !== ''; // the chain's key covers its steps (§13.2, §13.3)
                 $resp = $this->call($id, $step['params'], $stepText, true, $agent);
+                $this->chainKeyed = false;
                 if ($pkey !== '' && !isset($resp['error']) && ($resp['result']['structuredContent']['status'] ?? '') !== 'refused') {
                     $kept['steps'][$sid] = $resp['result'];
                     $this->kept($pkey, $kept, Protocol::IDEMPOTENCY_LIFE);

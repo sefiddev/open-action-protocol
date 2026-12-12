@@ -1,0 +1,9 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/delivery-options.json", "title": "delivery-options@1",
+ "type": "object", "required": ["options"],
+ "properties": {
+  "options": {"type": "array", "items": {"type": "object", "required": ["id", "method", "title", "totals"],
+   "properties": {"id": {"type": "string", "minLength": 1}, "method": {"type": "string"}, "title": {"type": "string", "minLength": 1}, "description": {"type": "string"},
+    "totals": {"type": "array", "items": {"$ref": "total.json"}}, "earliest": {"type": "string"}, "latest": {"type": "string"}}}},
+  "selected": {"type": "string"},
+  "messages": {"type": "array", "items": {"$ref": "message.json"}}
+ }}

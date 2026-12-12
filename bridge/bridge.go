@@ -16,6 +16,7 @@ package bridge
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,7 @@ type Checkout struct {
 	Status   string     `json:"status"` // incomplete, requires_escalation, complete_in_progress, completed, canceled
 	Lines    []Line     `json:"lines"`
 	Total    int64      `json:"total"`
+	Totals   []Total    `json:"totals,omitempty"` // the store's own typed totals (DCP §9.3), when it gives them
 	Currency string     `json:"currency"`
 	Buyer    Buyer      `json:"buyer"`
 	Address  Address    `json:"address"`
@@ -72,6 +74,13 @@ type Checkout struct {
 	Note     string     `json:"note,omitempty"`
 	Created  time.Time  `json:"created"`
 	Updated  time.Time  `json:"updated"`
+}
+
+// Total is one of the store's typed totals (DCP total@1): subtotal, discount, delivery, tax, fee, total, ….
+type Total struct {
+	Type   string `json:"type"`
+	Label  string `json:"label,omitempty"`
+	Amount int64  `json:"amount"`
 }
 
 // Line is one cart line, as the store counted it.
@@ -466,8 +475,9 @@ func copyCart(c *Checkout, data json.RawMessage) error {
 			Price     Money  `json:"price"`
 			Total     Money  `json:"total"`
 		} `json:"lines"`
-		Total    Money  `json:"total"`
-		Currency string `json:"currency"` // Sefid's store profile keeps it here
+		Total    Money   `json:"total"`
+		Totals   []Total `json:"totals"`
+		Currency string  `json:"currency"` // Sefid's store profile keeps it here
 	}
 	if err := json.Unmarshal(data, &cart); err != nil {
 		return fmt.Errorf("%w: the cart is not cart@1", ErrUnavailable)
@@ -480,7 +490,7 @@ func copyCart(c *Checkout, data json.RawMessage) error {
 		}
 		c.Lines = append(c.Lines, Line{ID: l.LineID, ProductID: l.ProductID, Title: title, Quantity: l.Quantity, Unit: l.Price.Amount, Total: l.Total.Amount})
 	}
-	c.Total, c.Currency = cart.Total.Amount, cart.Total.Currency
+	c.Total, c.Currency, c.Totals = cart.Total.Amount, cart.Total.Currency, cart.Totals
 	if c.Currency == "" {
 		c.Currency = cart.Currency
 	}
@@ -803,7 +813,13 @@ func (b *Bridge) Place(ctx context.Context, c *Checkout) (string, error) {
 		}
 		addArgs = m
 	}
-	e, err := b.call(ctx, "addresses.add", addArgs, me)
+	// DCP §13.2 (decision 0256): an address is saved only with a key; the same checkout and the same address give the
+	// same key, so a retry saves it once, and a corrected address is a new one
+	addOpts := me
+	ab, _ := json.Marshal(addArgs)
+	sum := sha256.Sum256(append([]byte(c.ID+"\x00address\x00"), ab...))
+	addOpts.IdempotencyKey = hex.EncodeToString(sum[:16])
+	e, err := b.call(ctx, "addresses.add", addArgs, addOpts)
 	var se *StoreError
 	if errors.As(err, &se) {
 		return "", &AddressError{Store: se}
@@ -841,11 +857,12 @@ func (b *Bridge) Place(ctx context.Context, c *Checkout) (string, error) {
 	}
 	// order@1 with a pay link, or Sefid's store profile's {"orderId", "total", "currency", "payUrl"}
 	var order struct {
-		ID       string `json:"id"`
-		OrderID  string `json:"orderId"`
-		Total    Money  `json:"total"`
-		Currency string `json:"currency"`
-		PayURL   string `json:"payUrl"`
+		ID       string  `json:"id"`
+		OrderID  string  `json:"orderId"`
+		Total    Money   `json:"total"`
+		Currency string  `json:"currency"`
+		PayURL   string  `json:"payUrl"`
+		Totals   []Total `json:"totals"`
 		Links    []struct {
 			URL  string `json:"url"`
 			Kind string `json:"kind"`
@@ -869,6 +886,9 @@ func (b *Bridge) Place(ctx context.Context, c *Checkout) (string, error) {
 	c.Order, c.Status, c.Updated = order.ID, "complete_in_progress", b.now()
 	if order.Total.Amount > 0 {
 		c.Total = order.Total.Amount // the store's own total, shipping included
+	}
+	if len(order.Totals) > 0 {
+		c.Totals = order.Totals
 	}
 	return c.Pay, b.sessions().Put(ctx, c)
 }

@@ -5,9 +5,10 @@
 - **Both ways.** The agent calls the store, and the store calls the agent back, even an agent with no public address.
 - **Sealed.** Beyond TLS, every message is encrypted and authenticated end to end, with keys from a hybrid X25519 + ML-KEM-768 handshake.
 - **Post-quantum.** Hybrid key exchange and hybrid signatures (Ed25519 + ML-DSA-65). None of UCP, ACP or MCP names any.
-- **Light on a small host.** On a real WooCommerce store with one vCPU, a sealed DCP read costs the host what a plain JSON read costs (about 53 to 59 ms for every protocol: WordPress itself is most of it), and a day of a million store operations costs 16.4 CPU hours, the same as plain UCP, against 16.9 for signed UCP and 23.7 for MCP, and leaves half UCP's database rows. [Measured](#lightness-on-a-cheap-woocommerce-host).
+- **Light on a small host.** On a real WooCommerce store with one vCPU, a sealed DCP read costs the host what a plain JSON read costs (about 53 to 59 ms for every protocol: WordPress itself is most of it), and a day of a million store operations costs 16.6 CPU hours, about what plain UCP costs (16.9), against 17.2 for signed UCP and 24.0 for MCP, and leaves half UCP's database rows. [Measured](#lightness-on-a-cheap-woocommerce-host).
 - **Nothing kept per agent.** A store hands each agent its session as a sealed ticket and answers reads without remembering them, so any of its servers answers any request with nothing shared between them. With 100 requests in flight, one core answers 21,756 sealed product reads a second: 2.2 times plain MCP, 2.8 times signed UCP. [Measured](#capacity-100-requests-at-once).
 - **Built for many calls.** A session and the first call in one round trip; a retried order runs once; several dependent calls in one round trip; a signed receipt for every confirmed order.
+- **The best of UCP and ACP, too.** A quote the store signs and honours, typed totals, delivery choices, coupons, return policies, sign-in scopes and revocation, interventions, idempotency rules and JSON Schemas, all brought in on 2026-12-12 as additions that break nothing. [What DCP took](#what-dcp-took-from-ucp-and-acp).
 - **Reaches every agent.** Through the [bridge](#reach-every-agent-from-one-dcp-store), one DCP store is also a UCP (REST, MCP and A2A), ACP and plain MCP store.
 - **Three SDKs.** Go, TypeScript and PHP (WordPress and WooCommerce), all passing the same conformance vectors and tested against each other on the wire.
 
@@ -16,6 +17,7 @@
 ## Contents
 
 - [Where DCP is ahead](#where-dcp-is-ahead)
+- [What DCP took from UCP and ACP](#what-dcp-took-from-ucp-and-acp)
 - [Where DCP is not ahead](#where-dcp-is-not-ahead)
 - [Reach every agent from one DCP store](#reach-every-agent-from-one-dcp-store)
 - [Measured](#measured)
@@ -32,7 +34,7 @@ Each row from the protocols' own published specs (UCP 2026-08-25, ACP 2026-04-17
 
 | | DCP | [UCP](https://ucp.dev/latest/specification/overview/) | [ACP](https://github.com/agentic-commerce-protocol/agentic-commerce-protocol) | [MCP](https://modelcontextprotocol.io/specification/2026-07-28) |
 |---|---|---|---|---|
-| A day of a million store operations on a one-vCPU WooCommerce host ([measured](#lightness-on-a-cheap-woocommerce-host)) | **16.4 CPU hours, 40 thousand rows left** | 16.4 h, 80 thousand rows; signed: 16.9 h | not comparable: its catalog is a feed outside the protocol | 23.7 h: a session opened per conversation |
+| A day of a million store operations on a one-vCPU WooCommerce host ([measured](#lightness-on-a-cheap-woocommerce-host)) | **16.6 CPU hours, 40 thousand rows left** | 16.9 h, 80 thousand rows; signed: 17.2 h | not comparable: its catalog is a feed outside the protocol | 24.0 h: a session opened per conversation |
 | Sealed or signed requests one core answers, 100 in flight ([measured](#capacity-100-requests-at-once)) | **21,756 product reads a second**, every message sealed | 7,644 signed (31,035 with nothing signed) | n/a: no catalog in the protocol | 10,046 |
 | State a business keeps per agent | **none**: the session is a ticket the agent carries, reads are not remembered ([§4.8](spec/dcp-1.0.md), [§4.5](spec/dcp-1.0.md)) | none, and nothing sealed | none, and nothing sealed | a session per client, by default |
 | Post-quantum key exchange and signatures | **yes**: X25519 + ML-KEM-768, Ed25519 + ML-DSA-65 ([§4](spec/dcp-1.0.md)) | none named (ES256, ES384, EdDSA) | none named | none named |
@@ -47,13 +49,35 @@ Each row from the protocols' own published specs (UCP 2026-08-25, ACP 2026-04-17
 | The buyer's money stays out of the agent's hands | **yes**: the buyer pays on the store's own page | no: payment handlers, AP2 | no: delegated payment | no protocol for it |
 | A retried write runs once | yes ([§13.2](spec/dcp-1.0.md)) | yes | yes | no |
 | Product search in the protocol | yes ([§9](spec/dcp-1.0.md)) | yes | no: a product feed | no |
+| A price the store promises before the yes | **yes**: a post-quantum signed quote, checked by the store with a MAC and nothing kept ([§9.3](spec/dcp-1.0.md)) | yes: an AP2 mandate (classical signatures) | no: totals in a session the store keeps | no |
+| The buyer limits what an agent may do, and cuts it off | **yes**: scopes in the signed identity, `signin.revoke` ([§9.4](spec/dcp-1.0.md)) | yes: OAuth scopes in identity linking | no | no |
+| A store never sends a step the agent cannot carry out | yes: interventions in both signed documents ([§3.4](spec/dcp-1.0.md)) | yes: capability intersection | yes: interventions | no |
+
+## What DCP took from UCP and ACP
+
+On 2026-12-12 we read both specifications in full (UCP at `6ebfda2`, ACP at `7fdd78d`) and brought into DCP what they do well, as additions to version 1 that break nothing ([§11.1](spec/dcp-1.0.md)). With credit where it came from:
+
+| From | What DCP has now |
+|---|---|
+| UCP's AP2 mandate | a **signed quote**: the store's exact lines, delivery, coupons, tax and total, signed with its key and honoured until it expires; an order on it is placed on those terms or refused (`totals_changed`), and a quote is used once ([§9.3](spec/dcp-1.0.md)) |
+| ACP and UCP checkout | **typed totals** (`total@1`), **delivery options**, **coupons** with a warning for each code that did not apply, **messages** with severity and disclosures that must be shown, order **status, fulfilments and adjustments**, **return policies** as data ([§9.3](spec/dcp-1.0.md)) |
+| ACP's catalog and UCP's | **batch reads** with `notFound` and **related products** (substitute, goes well with, similar) |
+| ACP's idempotency rules | written rules for a retried write: a required key on orders and addresses, a shared store for several instances, a replay marked, a running duplicate waits, a broken store fails closed ([§13.2](spec/dcp-1.0.md)) |
+| UCP's identity linking | **sign-in scopes** (read orders but not buy), **`signin.revoke`** to cut one agent off at one store, and a fresh sign-in for a step worth more (`maxAge`) ([§9.4](spec/dcp-1.0.md)) |
+| ACP's interventions and UCP's capability intersection | **interventions** in both signed documents, so a store never sends a step the agent cannot carry out, and **`continue`**, the store's own page, on every dead end ([§3.4](spec/dcp-1.0.md), [§6.1](spec/dcp-1.0.md)) |
+| UCP's versioning rules | what is additive and what is breaking, an **extension lifecycle**, and names owned by their authors ([§11.1](spec/dcp-1.0.md)) |
+| both | **JSON Schemas** for the shared types and a test that checks every JSON example of the spec ([`spec/schemas`](spec/schemas)); consent and write-only attribution; `SECURITY.md` |
+
+And where we went further than either: **random hourly ticket keys erased after 48 hours** (a key read later opens no recorded traffic, [§4.8](spec/dcp-1.0.md)), **strict JSON** refused at every entry (duplicate keys, inexact integers, lone surrogates; 330 ns with no allocation, [§4.6](spec/dcp-1.0.md)), **fetch safety** for every URL a party fetches ([§3.2](spec/dcp-1.0.md)), a **handshake limit** before any post-quantum work ([§4.9](spec/dcp-1.0.md)), and **key rotation** the old key vouches for ([§3.3](spec/dcp-1.0.md)). Together they cost DCP 1.4% of its reads a second on one core and 3.7% of its order-status calls (same box, same minute, [`bench/results/capacity-20261212-ab-best-of-all.md`](bench/results/capacity-20261212-ab-best-of-all.md)).
+
+What we did not take: payment by the agent (UCP's payment handlers, ACP's delegated payment) and state kept per agent; the buyer pays on the store's own page, and a store keeps nothing per agent.
 
 ## Where DCP is not ahead
 
 - **Against plain JSON with nothing sealed.** With 100 requests in flight, UCP with no signatures answers 31,035 reads a second on one core and DCP 21,756: sealing every message costs about 14 µs a request. Against UCP signed, as it recommends, DCP answers 2.8 times as many.
-- **A confirmed order costs the host more.** The store signs a post-quantum receipt for every order the buyer said yes to: a checkout made ready to pay is 117 ms of the host's CPU, against 75 to 77 for ACP and MCP (UCP takes 131 over its two requests). At 2% of a day's work it is under 0.3 CPU hours in a million operations.
-- **The first contact** costs 21.6 kB against 2.8 to 4.9 kB, and 125 ms of the host against 106 for UCP: two post-quantum keys and a hybrid handshake, once per agent and store a day. The document's hourly refresh is a 304 of 737 bytes.
-- **CPU on a WordPress host is a tie with plain UCP.** A day of a million operations is 16.4 CPU hours for both (runs vary by about 3%); DCP is ahead of signed UCP and MCP, not of UCP with nothing signed. Plain MCP keeps no rows at all, because it has neither replay protection nor idempotency.
+- **A confirmed order costs the host more.** The store signs a post-quantum receipt for every order the buyer said yes to: a checkout made ready to pay is 131.5 ms of the host's CPU, against 91 to 92 for ACP and MCP (UCP takes 145 over its two requests). At 2% of a day's work it is under 0.3 CPU hours in a million operations.
+- **The first contact** costs 22.0 kB against 2.8 to 5.0 kB, and 129 ms of the host against 107 for UCP: two post-quantum keys and a hybrid handshake, once per agent and store a day. The document's hourly refresh is a 304 of 737 bytes.
+- **CPU on a WordPress host is about a tie with plain UCP.** A day of a million operations is 16.6 CPU hours for DCP and 16.9 for UCP with nothing signed (plugin 3.10.0), inside the 3% by which runs vary; DCP is ahead of signed UCP and MCP, not clearly of UCP with nothing signed. Plain MCP keeps no rows at all, because it has neither replay protection nor idempotency.
 - **Adoption.** UCP and ACP have the large platforms behind them. DCP runs in production between one agent (Sefid) and its stores.
 - **Payment by the agent.** DCP has none, by design. A protocol that lets the agent pay can finish a purchase without the buyer opening a page.
 - **Outside review.** None yet; [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) says what a reviewer should check and what we tested ourselves.
@@ -79,18 +103,18 @@ On a real store (Ketab-e Jam, 2026-12-11), every door passed: catalog, a checkou
 
 ### Lightness on a cheap WooCommerce host
 
-DCP's aim is a protocol a small shop's host can carry at millions of requests a day, not speed. The test is what each request really costs such a host, and from that, a day of a million: a real WordPress 7.2 and WooCommerce 11.3.2 on PHP 8.5-FPM with **one vCPU and 512 MB**, MariaDB 11.8 on 256 MB, 200 products. DCP goes through the Sefid WooCommerce plugin (3.9.0: tickets, reads unremembered); UCP, ACP and MCP through small WordPress doors over the very same store functions, each at the best its spec allows. Each request's own CPU is read inside PHP, its bytes on the wire (HTTP headers included, no TLS: TLS costs every protocol the same). 200 runs per cell, 60 for a first contact; 0 failed. [How it was measured](#how-it-was-measured).
+DCP's aim is a protocol a small shop's host can carry at millions of requests a day, not speed. The test is what each request really costs such a host, and from that, a day of a million: a real WordPress 7.2 and WooCommerce 11.3.2 on PHP 8.5-FPM with **one vCPU and 512 MB**, MariaDB 11.8 on 256 MB, 200 products. DCP goes through the Sefid WooCommerce plugin (3.10.0: tickets with random hourly keys, reads unremembered, the best of UCP and ACP); UCP, ACP and MCP through small WordPress doors over the very same store functions, each at the best its spec allows. Each request's own CPU is read inside PHP, its bytes on the wire (HTTP headers included, no TLS: TLS costs every protocol the same). 200 runs per cell, 60 for a first contact; 0 failed. [How it was measured](#how-it-was-measured).
 
 **One request.** Each cell: the host's CPU · bytes both ways.
 
 | | DCP | UCP REST | UCP REST signed (RFC 9421) | ACP | ACP signed | MCP |
 |---|---|---|---|---|---|---|
-| First contact: the document, then one product | 126.5 ms · 21.9 kB | 108.5 ms · 2.8 kB | as UCP REST | n/a | n/a | 161.6 ms · 4.9 kB (3 requests) |
-| Hourly refresh of the document | 66.9 ms · 737 B (a 304) | 52.9 ms · 1.2 kB | as UCP REST | n/a | n/a | n/a |
-| Catalog search, 10 products | 59.2 ms · 8.0 kB | 58.8 ms · 8.5 kB | 60.2 ms · 8.8 kB | n/a (a feed) | n/a | 59.2 ms · 13.9 kB |
-| One product | 53.0 ms · 2.4 kB | 53.9 ms · 1.7 kB | 56.9 ms · 2.0 kB | n/a | n/a | 54.7 ms · 2.3 kB |
-| Order status | 57.0 ms · 2.4 kB | 56.5 ms · 1.1 kB | 58.0 ms · 1.3 kB | n/a | n/a | 57.5 ms · 1.7 kB |
-| A checkout ready to pay (2 lines, buyer, address) | 129.0 ms · 7.9 kB | 144.1 ms · 3.7 kB (2 requests) | 143.5 ms · 4.4 kB (2 requests) | 88.9 ms · 2.1 kB | 87.3 ms · 2.2 kB | 87.5 ms · 2.7 kB |
+| First contact: the document, then one product | 129.1 ms · 22.0 kB | 106.7 ms · 2.8 kB | as UCP REST | n/a | n/a | 163.1 ms · 5.0 kB (3 requests) |
+| Hourly refresh of the document | 67.3 ms · 737 B (a 304) | 53.4 ms · 1.2 kB | as UCP REST | n/a | n/a | n/a |
+| Catalog search, 10 products | 60.1 ms · 8.1 kB | 61.3 ms · 8.5 kB | 60.7 ms · 8.8 kB | n/a (a feed) | n/a | 60.6 ms · 14.2 kB |
+| One product | 54.2 ms · 2.4 kB | 53.9 ms · 1.7 kB | 55.8 ms · 2.0 kB | n/a | n/a | 55.6 ms · 2.3 kB |
+| Order status | 57.0 ms · 2.6 kB | 57.5 ms · 1.1 kB | 60.5 ms · 1.3 kB | n/a | n/a | 58.0 ms · 2.1 kB |
+| A checkout ready to pay (2 lines, buyer, address) | 131.5 ms · 8.2 kB | 145.0 ms · 3.7 kB (2 requests) | 146.9 ms · 4.4 kB (2 requests) | 91.3 ms · 2.1 kB | 92.2 ms · 2.2 kB | 90.8 ms · 2.7 kB |
 
 About 52 ms of every request, whatever the protocol, is WordPress and WooCommerce starting. DCP's sealing, hybrid session and identity add nothing measurable to a read; its post-quantum receipt adds about 41 ms to a confirmed order.
 
@@ -98,21 +122,21 @@ About 52 ms of every request, whatever the protocol, is WordPress and WooCommerc
 
 | A day of a million store operations | HTTP requests | CPU hours | Bandwidth | vCPUs at the peak hour | Rows kept at the day's end |
 |---|---|---|---|---|---|
-| DCP | 1.00 million | **16.4** | 5.2 GB | **2.5** | **40 thousand** |
-| UCP REST | 1.02 million | 16.4 | 4.8 GB | 2.5 | 80 thousand |
-| UCP REST signed | 1.02 million | 16.9 | 5.1 GB | 2.6 | 80 thousand |
-| MCP | 1.50 million | 23.7 | 8.3 GB | 3.6 | 0 |
+| DCP | 1.00 million | **16.6** | 5.3 GB | **2.5** | **40 thousand** |
+| UCP REST | 1.02 million | 16.9 | 4.8 GB | 2.6 | 80 thousand |
+| UCP REST signed | 1.02 million | 17.2 | 5.1 GB | 2.6 | 80 thousand |
+| MCP | 1.50 million | 24.0 | 8.6 GB | 3.6 | 0 |
 
-At ten million a day: DCP 24.5 vCPUs at the peak hour, UCP 24.5, UCP signed 25.1, MCP 35.3. One vCPU answers 409 thousand store operations a day with DCP, 409 thousand with UCP, 398 thousand with UCP signed, 284 thousand with MCP. ACP is left out of the day: its catalog is a product feed outside the protocol.
+At ten million a day: DCP 24.7 vCPUs at the peak hour, UCP 25.1, UCP signed 25.6, MCP 35.8. One vCPU answers 405 thousand store operations a day with DCP, 398 thousand with UCP, 391 thousand with UCP signed, 280 thousand with MCP. ACP is left out of the day: its catalog is a product feed outside the protocol.
 
 **What made it light (2026-12-12, the same host and day).** The first run found DCP the heaviest but one. Six changes, in all three SDKs where they apply and in the plugin:
 
-| A day of a million | Plugin 3.7.0 | The key made only when signing, no text copy when sealed | 3.8.0: identity by reference, nonces in their own table | 3.9.0: tickets, reads unremembered, one row per keyed chain |
-|---|---|---|---|---|
-| CPU hours | 21.0 | 17.7 | 16.2 | **16.4** |
-| Bandwidth | 10.0 GB | 6.6 GB | 4.8 GB | **5.2 GB** |
-| Rows left at the day's end | 2.16 million | 2.16 million | 179 thousand | **40 thousand** |
-| Catalog search | 71.8 ms · 14.3 kB | 58.4 ms · 7.7 kB | 59.1 ms · 7.7 kB | 59.2 ms · 8.0 kB |
+| A day of a million | Plugin 3.7.0 | The key made only when signing, no text copy when sealed | 3.8.0: identity by reference, nonces in their own table | 3.9.0: tickets, reads unremembered, one row per keyed chain | 3.10.0: the best of UCP and ACP (decision 0256) |
+|---|---|---|---|---|---|
+| CPU hours | 21.0 | 17.7 | 16.2 | 16.4 | **16.6** |
+| Bandwidth | 10.0 GB | 6.6 GB | 4.8 GB | 5.2 GB | **5.3 GB** |
+| Rows left at the day's end | 2.16 million | 2.16 million | 179 thousand | 40 thousand | **40 thousand** |
+| Catalog search | 71.8 ms · 14.3 kB | 58.4 ms · 7.7 kB | 59.1 ms · 7.7 kB | 59.2 ms · 8.0 kB | 60.1 ms · 8.1 kB |
 
 1. **The post-quantum signing key** (ML-DSA-65) was made from its seed on every request, about 10 ms of pure PHP on that vCPU; now only when something is signed.
 2. **A sealed answer carried its data twice,** as JSON text for plain MCP clients and as structure; only a DCP client reads a sealed answer, so the text copy is gone ([§6.1](spec/dcp-1.0.md)).
@@ -121,7 +145,7 @@ At ten million a day: DCP 24.5 vCPUs at the peak hour, UCP 24.5, UCP signed 25.1
 5. **The session and the identity were rows too;** now the agent carries the session as a sealed ticket and the identity as a sealed reference ([§4.8](spec/dcp-1.0.md)): no session or identity rows at all.
 6. **A keyed checkout of four steps kept four answers;** now one, written after each step, so a chain cut halfway and sent again still runs nothing twice. (The first count here missed these rows and said 59 thousand for 3.8.0; it was 179 thousand.)
 
-The four runs: [`bench/results/light-20261212-0716-plugin-3.7.0.md`](bench/results/light-20261212-0716-plugin-3.7.0.md), [`…-0723-lazy-key-no-text-copy.md`](bench/results/light-20261212-0723-lazy-key-no-text-copy.md), [`…-0734-plugin-3.8.0.md`](bench/results/light-20261212-0734-plugin-3.8.0.md), [`…-0930-plugin-3.9.0.md`](bench/results/light-20261212-0930-plugin-3.9.0.md), each beside its raw numbers. Runs of the same plugin vary by about 3% in CPU.
+The four runs: [`bench/results/light-20261212-0716-plugin-3.7.0.md`](bench/results/light-20261212-0716-plugin-3.7.0.md), [`…-0723-lazy-key-no-text-copy.md`](bench/results/light-20261212-0723-lazy-key-no-text-copy.md), [`…-0734-plugin-3.8.0.md`](bench/results/light-20261212-0734-plugin-3.8.0.md), [`…-0930-plugin-3.9.0.md`](bench/results/light-20261212-0930-plugin-3.9.0.md), [`…-1243-plugin-3.10.0-final.md`](bench/results/light-20261212-1243-plugin-3.10.0-final.md), each beside its raw numbers. The UCP and MCP doors did not change between the 3.9.0 and 3.10.0 runs; their 2 to 3% rise is the box itself, so 3.10.0 costs DCP about nothing on a WordPress host. Runs of the same plugin vary by about 3% in CPU.
 
 ### Capacity: 100 requests at once
 
@@ -178,7 +202,7 @@ Most agent protocols are one-way: the AI asks and the business answers. Commerce
         each side pins the other's key once; each direction has its own sealed session
 ```
 
-Six questions a careful reader asks of a store protocol, and DCP's answer to each ([§13](spec/dcp-1.0.md)):
+Eight questions a careful reader asks of a store protocol, and DCP's answer to each ([§13](spec/dcp-1.0.md), [§9](spec/dcp-1.0.md)):
 
 | The question | DCP's answer |
 |---|---|
@@ -188,6 +212,8 @@ Six questions a careful reader asks of a store protocol, and DCP's answer to eac
 | A purchase is several calls. Why several round trips? | It is not: a pipeline, where a later step reads an earlier one. |
 | The agent and the store disagree about the order. Whose log is right? | Neither is needed: the store signed a receipt. |
 | The agent is an app on a phone, with no public address. Can the store reach it? | Yes: it listens down its own session (`dcp/listen`). |
+| The price changed between «here is your total» and «yes». What is charged? | The store's signed quote, or nothing: it is placed on the quote's terms or refused with `totals_changed`, and used once. |
+| The buyer wants the agent to read orders but never buy. Can the store hold it to that? | Yes: the scope travels in the buyer's signed identity, and `signin.revoke` cuts one agent off at one store. |
 
 ## Get started
 
@@ -214,12 +240,14 @@ It verifies the store's signed document, shows its keys and what it speaks, list
 | | |
 |---|---|
 | [`spec/dcp-1.0.md`](spec/dcp-1.0.md) | the specification, version 1.0 |
+| [`spec/schemas/`](spec/schemas) | JSON Schemas for the shared types, with examples that must pass and examples that must fail |
 | [`go/`](go) | Go SDK: `oacrypto` (keys, the handshakes, sealing, canonical JSON) and `oa` (discovery, the envelope, the change feed, notices, server and client, pipelines, receipts, listen); `cmd/dcp`, the terminal tool |
 | [`ts/`](ts), [`php/`](php) | TypeScript and PHP SDKs |
 | [`conformance/`](conformance) | vectors made by the Go SDK and passed by the other two; a TypeScript store and a PHP store driven by the Go client on the wire |
 | [`bridge/`](bridge) | the bridge to UCP (REST, MCP, A2A), ACP and plain MCP |
 | [`bench/`](bench) | the lightness test on a real WooCommerce host (`light/`), the middlebox tests, the servers they use and the raw results |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | the package for an outside review |
+| [`SECURITY.md`](SECURITY.md) | how to report a vulnerability privately |
 
 A store's discovery document carries an ETag in all three SDKs: an agent that has it gets a 304.
 

@@ -1,0 +1,8 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/total.json", "title": "total@1",
+ "type": "object", "required": ["type", "amount"],
+ "properties": {
+  "type": {"type": "string", "minLength": 1},
+  "label": {"type": "string"},
+  "amount": {"type": "integer"},
+  "lines": {"type": "array", "items": {"type": "object", "required": ["label", "amount"], "properties": {"label": {"type": "string"}, "amount": {"type": "integer"}}}}
+ }}

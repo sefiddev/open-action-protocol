@@ -70,6 +70,9 @@ func main() {
 	case "capacity":
 		capacity(os.Args[2:])
 		return
+	case "commerce":
+		commerce(os.Args[2:])
+		return
 	case "caps":
 		caps(os.Args[2:])
 	default:

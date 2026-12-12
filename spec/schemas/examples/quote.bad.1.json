@@ -1,0 +1,2 @@
+{"currency": "IRT", "lines": [{"productId": "202", "title": "Book", "quantity": 2, "price": 293000.5, "total": 586001}],
+ "totals": [{"type": "subtotal", "amount": 586001}, {"type": "total", "amount": 586001}], "id": "q-1-a", "expires": "2026-12-12T12:44:08Z", "mac": "499188.x", "sig": "oa1.x"}

@@ -1,0 +1,9 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/media.json", "title": "media@1 (an unknown type is skipped by the reader, never fatal)",
+ "type": "object", "required": ["type", "url"],
+ "properties": {
+  "type": {"type": "string"},
+  "url": {"type": "string", "pattern": "^https://"},
+  "alt": {"type": "string"},
+  "width": {"type": "integer", "minimum": 1},
+  "height": {"type": "integer", "minimum": 1}
+ }}

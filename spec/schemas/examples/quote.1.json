@@ -1,0 +1,5 @@
+{"currency": "IRT", "lines": [{"productId": "202", "title": "Book 193: notes on light protocols", "quantity": 2, "price": 29300000, "total": 58600000}],
+ "totals": [{"type": "subtotal", "amount": 58600000}, {"type": "discount", "amount": -5860000}, {"type": "delivery", "amount": 5000000}, {"type": "total", "amount": 57740000}],
+ "address": {"id": "shipping", "city": "Tehran"}, "delivery": {"id": "flat_rate:1", "title": "Post"}, "coupons": ["light10"],
+ "consent": [{"purpose": "marketing.email", "text": "Send me the newsletter"}],
+ "id": "q-211-3f2a9c1d7e4b", "expires": "2026-12-12T12:44:08Z", "mac": "499188.yPOK8Xg-QBV6xj_h8AnPF81C1VcRonIEVwBP5hH3_as", "sig": "oa1.example"}

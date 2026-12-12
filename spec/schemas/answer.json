@@ -1,0 +1,8 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/answer.json", "title": "answer@1",
+ "type": "object", "required": ["plain"],
+ "properties": {
+  "plain": {"type": "string"},
+  "markdown": {"type": "string"},
+  "links": {"type": "array", "items": {"type": "object", "required": ["title", "url"], "properties": {"title": {"type": "string"}, "url": {"type": "string", "pattern": "^https://"}, "id": {"type": "string"}, "type": {"type": "string"}}}},
+  "messages": {"type": "array", "items": {"$ref": "message.json"}}
+ }}

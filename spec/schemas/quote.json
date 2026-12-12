@@ -1,0 +1,18 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/quote.json", "title": "quote@1",
+ "type": "object", "required": ["id", "expires", "currency", "lines", "totals", "mac", "sig"],
+ "properties": {
+  "id": {"type": "string", "minLength": 1},
+  "expires": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"},
+  "currency": {"type": "string", "minLength": 3},
+  "lines": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["productId", "title", "quantity", "price", "total"],
+   "properties": {"productId": {"type": "string"}, "title": {"type": "string"}, "quantity": {"type": "integer", "minimum": 1}, "price": {"type": "integer"}, "total": {"type": "integer"}}}},
+  "totals": {"$ref": "totals.json"},
+  "delivery": {"type": "object", "required": ["id", "title"], "properties": {"id": {"type": "string"}, "title": {"type": "string"}}},
+  "address": {"type": "object"},
+  "coupons": {"type": "array", "items": {"type": "string"}},
+  "policies": {"type": "array", "items": {"$ref": "policy.json"}},
+  "consent": {"type": "array", "items": {"type": "object", "required": ["purpose", "text"], "properties": {"purpose": {"type": "string"}, "text": {"type": "string"}}}},
+  "messages": {"type": "array", "items": {"$ref": "message.json"}},
+  "mac": {"type": "string", "pattern": "^\\d+\\.[A-Za-z0-9_-]+$"},
+  "sig": {"type": "string", "minLength": 1}
+ }}

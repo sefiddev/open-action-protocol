@@ -6,10 +6,10 @@ set -euo pipefail
 src="$(cd "$(dirname "$0")/../ts/src" && pwd)"
 dest="${1:?dest dir}"
 mkdir -p "$dest"
-for f in canon.ts crypto.ts protocol.ts client.ts index.ts; do
+for f in canon.ts crypto.ts fetch.ts protocol.ts client.ts index.ts; do
   sum=$(shasum -a 256 "$src/$f" | cut -d' ' -f1)
   { echo "// Vendored from github.com/sefiddev/open-action-protocol ts/src/$f, sha256 $sum. Do not edit here;"
     echo "// change the SDK and run scripts/vendor.sh again."
     sed -E 's#(from "\./[a-z-]+)\.ts"#\1"#' "$src/$f"; } > "$dest/$f"
 done
-echo "vendored 4 files into $dest"
+echo "vendored 6 files into $dest"

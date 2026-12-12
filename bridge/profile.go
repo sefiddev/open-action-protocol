@@ -133,3 +133,55 @@ func storeNo(data json.RawMessage) *StoreError {
 	}
 	return nil
 }
+
+// mappedTotals turns the store's typed totals (DCP §9.3) into UCP's and ACP's totals, in the same unit as the lines
+// the bridge shows: a store that counts its typed totals in a smaller unit than its cart (Sefid's WordPress plugin:
+// minor units beside major) is scaled by the power of ten that makes both totals agree; nil when they cannot agree,
+// and the caller keeps its own subtotal and total. Delivery is UCP's and ACP's fulfillment; refunds are not a
+// checkout total and are left out; discounts are shown as positive amounts, as both protocols do.
+func mappedTotals(c *Checkout, acp bool) []any {
+	var total int64 = -1
+	for _, t := range c.Totals {
+		if t.Type == "total" {
+			total = t.Amount
+		}
+	}
+	if total < 0 || c.Total <= 0 {
+		return nil
+	}
+	var f int64
+	for _, k := range []int64{1, 10, 100, 1000} {
+		if total == c.Total*k {
+			f = k
+			break
+		}
+	}
+	if f == 0 {
+		return nil
+	}
+	names := map[string][2]string{
+		"subtotal": {"subtotal", "Subtotal"}, "items_discount": {"items_discount", "Item discounts"}, "discount": {"discount", "Discount"},
+		"delivery": {"fulfillment", "Delivery"}, "tax": {"tax", "Tax"}, "fee": {"fee", "Fees"}, "total": {"total", "Total"},
+	}
+	out := []any{}
+	for _, t := range c.Totals {
+		n, known := names[t.Type]
+		if !known || t.Amount%f != 0 {
+			continue
+		}
+		amt := t.Amount / f
+		if amt < 0 {
+			amt = -amt
+		}
+		m := map[string]any{"type": n[0], "amount": amt}
+		if acp {
+			label := t.Label
+			if label == "" {
+				label = n[1]
+			}
+			m["display_text"] = label
+		}
+		out = append(out, m)
+	}
+	return out
+}

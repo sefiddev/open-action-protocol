@@ -2,6 +2,7 @@
 // example a shop telling its assistant that a payment went through. Discovery with pinning, the hybrid handshake,
 // sealed calls, MCP's per-request _meta. Same wire as the Go client.
 import { Identity, needHybrid, openSession, PublicIdentity, Session, type OpenAnswer, type PQ } from "./crypto.ts";
+import { safeFetch } from "./fetch.ts";
 import { EXTENSION, MCP_VERSION, META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION, SEALED_TYPE, hybridKeys, verifyDocument, type CallResult, type DiscoveryDoc } from "./protocol.ts";
 
 export interface Pins {
@@ -62,9 +63,9 @@ export class OpenActionClient {
   async discover(docURL: string): Promise<Site> {
     const hit = this.sites.get(docURL);
     if (hit && Date.now() - hit.at < 3_600_000) return hit;
-    const r = await this.f(docURL, { signal: AbortSignal.timeout(10_000) });
+    const r = await safeFetch(this.f, docURL); // §3.2: https, no redirect, no special-use address, a size cap
     if (!r.ok) throw new Error(`open action: discovery HTTP ${r.status}`);
-    const text = await r.text();
+    const text = r.text;
     const pin = await this.o.pins.get(docURL);
     let doc: DiscoveryDoc;
     try {
@@ -75,7 +76,8 @@ export class OpenActionClient {
     }
     if (!doc.endpoint) throw new Error("open action: the document has no endpoint");
     const k = doc.keys.sign[0]!;
-    if (!pin) await this.o.pins.set(docURL, { alg: k.alg, pub: k.pub });
+    // first contact pins the key; a key change the pinned key vouched for (§3.3) moves the pin to the new key
+    if (!pin || pin.alg !== k.alg || pin.pub !== k.pub) await this.o.pins.set(docURL, { alg: k.alg, pub: k.pub });
     if (hit && hit.doc.sig !== doc.sig) this.sessions.delete(docURL);
     const site = { url: docURL, doc, endpoint: new URL(doc.endpoint), at: Date.now() };
     this.sites.set(docURL, site);

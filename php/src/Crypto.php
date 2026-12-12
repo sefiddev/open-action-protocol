@@ -418,50 +418,103 @@ final class Session
 }
 
 /**
+ * A business's ticket keys (spec §4.8): one random 32-byte key per hour, shared by all its instances (one record an
+ * hour, never one per agent). get() gives the key for an hour; with $create it makes a random one when there is none,
+ * atomically (the first writer wins and every instance then reads that one), and null when there is none. A store
+ * erases keys older than Tickets::KEY_HOURS: once a key is gone no secret the business holds opens that hour's tickets,
+ * so recorded traffic stays closed even if the identity seed leaks later.
+ */
+interface TicketKeys
+{
+    /** @return string|null the 32-byte key */
+    public function get($hour, $create);
+}
+
+/**
+ * Keys as one file per hour in a directory only this business can read (created with an exclusive open, so the
+ * first writer wins). Never point it at a temporary directory shared with other sites.
+ */
+final class FileTicketKeys implements TicketKeys
+{
+    private $dir;
+
+    public function __construct($dir)
+    {
+        $this->dir = rtrim((string) $dir, '/');
+    }
+
+    public function get($hour, $create)
+    {
+        $f = $this->dir . '/t' . (int) $hour . '.key';
+        $k = @file_get_contents($f);
+        if (is_string($k) && strlen($k) === 32) return $k;
+        if (!$create) return null;
+        if (!is_dir($this->dir)) @mkdir($this->dir, 0700, true);
+        $h = @fopen($f, 'x');
+        if ($h !== false) {
+            fwrite($h, random_bytes(32));
+            fclose($h);
+            @chmod($f, 0600);
+            foreach ((array) glob($this->dir . '/t*.key') as $old) {
+                if ((int) substr(basename($old), 1) <= (int) $hour - Tickets::KEY_HOURS) @unlink($old);
+            }
+        }
+        $k = @file_get_contents($f);
+        return is_string($k) && strlen($k) === 32 ? $k : null;
+    }
+}
+
+/**
  * Session tickets and sealed references (spec §4.8, §4.7.1): a business that keeps nothing per agent. The session's
- * state travels with its agent, sealed with AES-256-GCM under a key derived each day from the business's identity seed;
- * any instance holding the same identity opens it. The same wire form as the Go SDK's oacrypto.Tickets:
- * "t1.<day>.<base64url(nonce || ciphertext || tag)>", a reference "r1.…"; today's key and yesterday's are taken.
+ * state travels with its agent, sealed with AES-256-GCM under the hour's random key from a TicketKeys store; any
+ * instance sharing the store opens it. The same wire form as the Go and TypeScript SDKs: "t2.<hour>.<b64url(nonce ‖
+ * ciphertext ‖ tag)>", a reference "r2.…". (Until 2026-12-12 a key derived from the identity seed each day, "t1.":
+ * no longer opened.)
  */
 final class Tickets
 {
-    private $seed;
+    const KEY_HOURS = 48;
+    const ACCEPT_HOURS = 25;
+
+    private $store;
     private $keys = array();
 
-    public function __construct($seed)
+    public function __construct(TicketKeys $store)
     {
-        $this->seed = (string) $seed;
+        $this->store = $store;
     }
 
-    private static function day($now)
+    private function key($hour, $create)
     {
-        return intdiv((int) $now, 86400);
-    }
-
-    private function key($day)
-    {
-        if (!isset($this->keys[$day])) $this->keys = array($day => hash_hkdf('sha256', $this->seed, 32, 'day:' . $day, 'dcp1 ticket'));
-        return $this->keys[$day];
+        if (isset($this->keys[$hour])) return $this->keys[$hour];
+        $k = $this->store->get($hour, $create);
+        if (!is_string($k) || strlen($k) !== 32) return null;
+        return $this->keys[$hour] = $k;
     }
 
     private function seal($kind, array $body, $now)
     {
-        $day = self::day($now);
+        $hour = intdiv((int) $now, 3600);
+        $key = $this->key($hour, true);
+        if ($key === null) throw new \RuntimeException('dcp: no ticket key');
         $nonce = random_bytes(12);
         $tag = '';
-        $ct = openssl_encrypt(json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'aes-256-gcm', $this->key($day), OPENSSL_RAW_DATA, $nonce, $tag, 'dcp1 ' . $kind . "\n" . $day, 16);
-        return $kind . '.' . $day . '.' . Crypto::b64($nonce . $ct . $tag);
+        $ct = openssl_encrypt(json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag, 'dcp1 ' . $kind . "\n" . $hour, 16);
+        return $kind . '.' . $hour . '.' . Crypto::b64($nonce . $ct . $tag);
     }
 
     private function open($kind, $s, $now)
     {
         $parts = explode('.', (string) $s, 3);
         if (count($parts) !== 3 || $parts[0] !== $kind || strlen($s) > 4096 || !ctype_digit($parts[1])) return null;
-        $day = (int) $parts[1];
-        if ($day !== self::day($now) && $day !== self::day($now) - 1) return null;
+        $hour = (int) $parts[1];
+        $cur = intdiv((int) $now, 3600);
+        if ($hour > $cur || $hour < $cur - self::ACCEPT_HOURS) return null;
+        $key = $this->key($hour, false);
+        if ($key === null) return null;
         $raw = Crypto::unb64($parts[2]);
         if (strlen($raw) < 28) return null;
-        $plain = openssl_decrypt(substr($raw, 12, -16), 'aes-256-gcm', $this->key($day), OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, -16), 'dcp1 ' . $kind . "\n" . $parts[1]);
+        $plain = openssl_decrypt(substr($raw, 12, -16), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, -16), 'dcp1 ' . $kind . "\n" . $parts[1]);
         if ($plain === false) return null;
         $b = json_decode($plain, true);
         if (!is_array($b) || (int) ($b['exp'] ?? 0) <= $now) return null;
@@ -471,13 +524,13 @@ final class Tickets
     /** The session's state for its agent to carry. */
     public function sealTicket(array $st, $agent, $now = null)
     {
-        return $this->seal('t1', array('agent' => (string) $agent, 'exp' => (int) $st['expires'], 'id' => (string) $st['id'], 'recv' => (string) $st['recv'], 'send' => (string) $st['send']), $now === null ? time() : $now);
+        return $this->seal('t2', array('agent' => (string) $agent, 'exp' => (int) $st['expires'], 'id' => (string) $st['id'], 'recv' => (string) $st['recv'], 'send' => (string) $st['send']), $now === null ? time() : $now);
     }
 
     /** array('st' => stored session, 'agent' => url), or null. */
     public function openTicket($s, $now = null)
     {
-        $b = $this->open('t1', $s, $now === null ? time() : $now);
+        $b = $this->open('t2', $s, $now === null ? time() : $now);
         if (!$b || empty($b['id'])) return null;
         return array('st' => array('id' => (string) $b['id'], 'expires' => (int) $b['exp'], 'send' => (string) $b['send'], 'recv' => (string) $b['recv']), 'agent' => (string) $b['agent']);
     }
@@ -485,14 +538,40 @@ final class Tickets
     /** A verified identity (its claims, without the signature) sealed for the agent that presented it. */
     public function sealRef($agent, $claimsJson, $exp, $now = null)
     {
-        return $this->seal('r1', array('agent' => (string) $agent, 'claims' => (string) $claimsJson, 'exp' => (int) $exp), $now === null ? time() : $now);
+        return $this->seal('r2', array('agent' => (string) $agent, 'claims' => (string) $claimsJson, 'exp' => (int) $exp), $now === null ? time() : $now);
     }
 
     /** The claims JSON a reference seals, when it was sealed for this agent; null otherwise. */
     public function openRef($s, $agent, $now = null)
     {
-        $b = $this->open('r1', $s, $now === null ? time() : $now);
+        $b = $this->open('r2', $s, $now === null ? time() : $now);
         if (!$b || ($b['agent'] ?? '') !== (string) $agent || empty($b['claims'])) return null;
         return (string) $b['claims'];
+    }
+
+    /** §9.3: the business's own check on a quote it issued, keyed by the hour's ticket key ("<hour>.<b64>"). */
+    public function quoteMac($canonical, $now = null)
+    {
+        $m = $this->mac($canonical, intdiv($now === null ? time() : (int) $now, 3600), true);
+        if ($m === null) throw new \RuntimeException('dcp: no ticket key');
+        return $m;
+    }
+
+    public function checkQuoteMac($canonical, $mac, $now = null)
+    {
+        $h = intdiv($now === null ? time() : (int) $now, 3600);
+        foreach (array($h, $h - 1) as $hour) {
+            $m = $this->mac($canonical, $hour, false);
+            if ($m !== null && hash_equals($m, (string) $mac)) return true;
+        }
+        return false;
+    }
+
+    private function mac($canonical, $hour, $create)
+    {
+        $k = $this->key($hour, $create);
+        if ($k === null) return null;
+        $qk = hash_hkdf('sha256', $k, 32, 'dcp1 quote', str_repeat("\0", 32));
+        return $hour . '.' . Crypto::b64(hash_hmac('sha256', (string) $canonical, $qk, true));
     }
 }

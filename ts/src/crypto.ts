@@ -3,6 +3,7 @@
 import { gcm } from "@noble/ciphers/aes.js";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { expand, extract } from "@noble/hashes/hkdf.js";
+import { hmac } from "@noble/hashes/hmac.js";
 import { sha256, sha384 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
@@ -14,7 +15,7 @@ export const SIGN_HYBRID = "ed25519+mldsa65";
 export const SIGN_CLASSIC = "ed25519";
 export const KEM_HYBRID = "x25519+mlkem768";
 export const KEM_CLASSIC = "x25519";
-export type Purpose = "discovery" | "session" | "identity" | "notice" | "hello" | "receipt";
+export type Purpose = "discovery" | "session" | "identity" | "notice" | "hello" | "receipt" | "rotation" | "quote";
 export type PQ = "required" | "preferred" | "none";
 
 export const MAX_SKEW_S = 300;
@@ -418,8 +419,8 @@ export function acceptHello(kem: KEMKey, req: HelloRequest, agent: PublicIdentit
 }
 
 // ───── session tickets and sealed references (spec §4.8, §4.7.1): a business that keeps nothing per agent ─────
-// The same wire form as the Go SDK's oacrypto.Tickets: "t1.<day>.<base64url(nonce ‖ ciphertext ‖ tag)>", a reference
-// "r1.…"; the day key is HKDF-SHA256(identity seed, salt "dcp1 ticket", info "day:<n>"); today's and yesterday's open.
+// The same wire form as the Go SDK's oacrypto.Tickets: "t2.<hour>.<base64url(nonce ‖ ciphertext ‖ tag)>", a reference
+// "r2.…"; the hour's key is random and kept by a TicketKeys store for TICKET_KEY_HOURS, then erased.
 interface TicketBody {
   agent: string;
   exp: number;
@@ -429,54 +430,103 @@ interface TicketBody {
   claims?: string;
 }
 
+/** §4.8: a business's ticket keys, one random 32-byte key per hour, shared by all its instances (one record an hour,
+ *  never one per agent). `get` gives the key for an hour; with `create` it makes a random one when there is none,
+ *  atomically (the first writer wins and every instance then reads that one), and null when there is none. A store
+ *  erases keys older than TICKET_KEY_HOURS: once a key is gone no secret the business holds opens that hour's tickets,
+ *  so recorded traffic stays closed even if the identity seed leaks later. Redis SET NX with an expiry fits. */
+export interface TicketKeys {
+  get(hour: number, create: boolean): Promise<Uint8Array | null> | Uint8Array | null;
+}
+
+export const TICKET_KEY_HOURS = 48;
+export const TICKET_ACCEPT_HOURS = 25;
+
+/** Keys in this process: one instance (a restart makes agents shake hands again once). */
+export class MemoryTicketKeys implements TicketKeys {
+  private readonly keys = new Map<number, Uint8Array>();
+  get(hour: number, create: boolean): Uint8Array | null {
+    const k = this.keys.get(hour);
+    if (k || !create) return k ?? null;
+    const n = randomBytes(32);
+    this.keys.set(hour, n);
+    for (const h of [...this.keys.keys()]) if (h <= hour - TICKET_KEY_HOURS) this.keys.delete(h);
+    return n;
+  }
+}
+
+/** §4.8 tickets and §4.7.1 sealed references, sealed under the hour's random key: "t2.<hour>.<b64>", "r2.<hour>.<b64>".
+ *  (Until 2026-12-12 a key derived from the identity seed for each day, "t1.": no longer opened.) The keys of the hours
+ *  used lately stay here, so a busy server reads its store once an hour, not once a request. */
 export class Tickets {
-  private keys = new Map<number, Uint8Array>();
-  constructor(private readonly seed: Uint8Array) {}
-  private key(day: number): Uint8Array {
-    let k = this.keys.get(day);
-    if (!k) {
-      k = expand(sha256, extract(sha256, this.seed, enc.encode("dcp1 ticket")), enc.encode("day:" + day), 32);
-      this.keys = new Map([[day, k]]);
-    }
+  private cache = new Map<number, Uint8Array>();
+  constructor(private readonly keys: TicketKeys) {}
+  private async key(hour: number, create: boolean): Promise<Uint8Array | null> {
+    const hit = this.cache.get(hour);
+    if (hit) return hit;
+    const k = await this.keys.get(hour, create);
+    if (!k || k.length !== 32) return null;
+    this.cache.set(hour, k);
+    for (const h of [...this.cache.keys()]) if (h <= hour - TICKET_KEY_HOURS) this.cache.delete(h);
     return k;
   }
-  private seal(kind: string, body: TicketBody, now: number): string {
-    const day = Math.floor(now / 86400);
+  private async seal(kind: string, body: TicketBody, now: number): Promise<string> {
+    const hour = Math.floor(now / 3600);
+    const k = await this.key(hour, true);
+    if (!k) throw new Error("dcp: no ticket key");
     const nonce = randomBytes(12);
-    const ct = gcm(this.key(day), nonce, enc.encode("dcp1 " + kind + "\n" + day)).encrypt(enc.encode(JSON.stringify(body)));
-    return kind + "." + day + "." + b64(cat(nonce, ct));
+    const ct = gcm(k, nonce, enc.encode("dcp1 " + kind + "\n" + hour)).encrypt(enc.encode(JSON.stringify(body)));
+    return kind + "." + hour + "." + b64(cat(nonce, ct));
   }
-  private open(kind: string, s: string, now: number): TicketBody | null {
-    const [k, d, body] = s.split(".");
-    if (s.split(".").length !== 3 || k !== kind || s.length > 4096 || !d || !body || !/^\d+$/.test(d)) return null;
-    const parts = [k, d, body] as const;
-    const day = Number(d),
-      today = Math.floor(now / 86400);
-    if (day !== today && day !== today - 1) return null;
+  private async open(kind: string, s: string, now: number): Promise<TicketBody | null> {
+    const parts = s.split(".");
+    if (parts.length !== 3 || parts[0] !== kind || s.length > 4096 || !parts[2] || !/^\d+$/.test(parts[1] ?? "")) return null;
+    const hour = Number(parts[1]),
+      cur = Math.floor(now / 3600);
+    if (hour > cur || hour < cur - TICKET_ACCEPT_HOURS) return null;
     try {
+      const k = await this.key(hour, false);
+      if (!k) return null;
       const raw = unb64(parts[2]);
       if (raw.length < 28) return null;
-      const b = JSON.parse(dec.decode(gcm(this.key(day), raw.subarray(0, 12), enc.encode("dcp1 " + kind + "\n" + parts[1])).decrypt(raw.subarray(12)))) as TicketBody;
+      const b = JSON.parse(dec.decode(gcm(k, raw.subarray(0, 12), enc.encode("dcp1 " + kind + "\n" + parts[1])).decrypt(raw.subarray(12)))) as TicketBody;
       return b && typeof b === "object" && Number(b.exp) > now ? b : null;
     } catch {
       return null;
     }
   }
   /** The session's state for its agent to carry. */
-  sealTicket(st: StoredSession, agent: string, now = nowS()): string {
-    return this.seal("t1", { agent, exp: st.expires, id: st.id, recv: st.recv, send: st.send }, now);
+  sealTicket(st: StoredSession, agent: string, now = nowS()): Promise<string> {
+    return this.seal("t2", { agent, exp: st.expires, id: st.id, recv: st.recv, send: st.send }, now);
   }
-  openTicket(s: string, now = nowS()): { st: StoredSession; agent: string } | null {
-    const b = this.open("t1", s, now);
+  async openTicket(s: string, now = nowS()): Promise<{ st: StoredSession; agent: string } | null> {
+    const b = await this.open("t2", s, now);
     if (!b || !b.id) return null;
     return { st: { id: b.id, expires: b.exp, send: b.send ?? "", recv: b.recv ?? "" }, agent: b.agent };
   }
   /** A verified identity (its claims, without the signature) sealed for the agent that presented it. */
-  sealRef(agent: string, claimsJson: string, exp: number, now = nowS()): string {
-    return this.seal("r1", { agent, claims: claimsJson, exp }, now);
+  sealRef(agent: string, claimsJson: string, exp: number, now = nowS()): Promise<string> {
+    return this.seal("r2", { agent, claims: claimsJson, exp }, now);
   }
-  openRef(s: string, agent: string, now = nowS()): string | null {
-    const b = this.open("r1", s, now);
+  async openRef(s: string, agent: string, now = nowS()): Promise<string | null> {
+    const b = await this.open("r2", s, now);
     return b && b.agent === agent && b.claims ? b.claims : null;
+  }
+  /** §9.3: the business's own check on a quote it issued, keyed by the hour's ticket key ("<hour>.<b64>"). */
+  async quoteMAC(canonical: string, now = nowS()): Promise<string> {
+    const m = await this.mac(canonical, Math.floor(now / 3600), true);
+    if (!m) throw new Error("dcp: no ticket key");
+    return m;
+  }
+  async checkQuoteMAC(canonical: string, mac: string, now = nowS()): Promise<boolean> {
+    const h = Math.floor(now / 3600);
+    for (const hour of [h, h - 1]) if ((await this.mac(canonical, hour, false)) === mac) return true;
+    return false;
+  }
+  private async mac(canonical: string, hour: number, create: boolean): Promise<string | null> {
+    const k = await this.key(hour, create);
+    if (!k) return null;
+    const qk = expand(sha256, extract(sha256, k, new Uint8Array(32)), enc.encode("dcp1 quote"), 32);
+    return hour + "." + b64(hmac(sha256, qk, enc.encode(canonical)));
   }
 }

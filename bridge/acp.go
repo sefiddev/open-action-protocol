@@ -115,6 +115,9 @@ func (b *Bridge) acpSession(c *Checkout) map[string]any {
 		"totals":              []any{map[string]any{"type": "subtotal", "display_text": "Subtotal", "amount": sub}, map[string]any{"type": "total", "display_text": "Total", "amount": c.Total}},
 		"fulfillment_options": []any{}, "messages": []any{}, "links": []any{map[string]any{"type": "terms_of_use", "url": b.storeOrigin()}},
 	}
+	if t := mappedTotals(c, true); t != nil {
+		out["totals"] = t // the store's own discount, delivery and tax lines (DCP §9.3)
+	}
 	if c.Buyer.Email != "" {
 		out["buyer"] = map[string]any{"email": c.Buyer.Email, "first_name": c.Buyer.Name, "phone_number": c.Buyer.Phone}
 	}

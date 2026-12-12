@@ -14,6 +14,8 @@ const LIGHT_HMAC = 'bench-acp-hmac-key';  // ACP's request signature key (local 
 function light_ucp_pub() { static $k = null; if ($k === null) $k = (string) @file_get_contents('/costs/ucp-agent.pem'); return $k; }
 
 add_filter('sefid_oa_agents', function ($a) { $a[] = 'http://web/agent.json'; return $a; });
+// the bench opens a new session per first-contact run on purpose; a shop keeps the plugin's limit (30 a minute)
+add_filter('sefid_oa_handshake_limits', function () { return array(1000000, 1000000); });
 
 /** One store op, exactly as the Sefid plugin's DCP tool runs it. */
 function light_store($route, $cb, $args, $uid = 0) {
@@ -225,3 +227,6 @@ add_action('rest_api_init', function () {
         return light_ok(array('jsonrpc' => '2.0', 'id' => $id, 'error' => array('code' => -32601, 'message' => 'Method not found')));
     }));
 });
+
+// the commerce check asks one consent purpose, as a shop with a newsletter would
+add_filter('sefid_dcp_consent_purposes', function () { return array(array('purpose' => 'marketing.email', 'text' => 'Send me the newsletter')); });

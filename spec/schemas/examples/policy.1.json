@@ -1,0 +1,2 @@
+{"type": "return", "description": "Return within 14 days of delivery for a refund; return post is on us.", "url": "https://shop.example/returns",
+ "return": {"eligibility": "window", "days": 14, "anchor": "delivered", "resolutions": ["refund", "exchange"], "methods": ["by_mail"], "fees": [{"type": "return_shipping", "amount": 0}]}}

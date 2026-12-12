@@ -1,0 +1,3 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/attribution.json", "title": "attribution (write-only, no personal data)",
+ "type": "object", "required": ["provider"],
+ "properties": {"provider": {"type": "string", "minLength": 1}, "token": {"type": "string"}, "publisherId": {"type": "string"}, "campaign": {"type": "string"}}}

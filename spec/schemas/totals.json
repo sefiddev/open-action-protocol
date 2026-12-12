@@ -1,0 +1,2 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://github.com/sefiddev/dcp/spec/schemas/totals.json", "title": "totals: exactly one subtotal and one total (checked by the test, §9.3)",
+ "type": "array", "minItems": 2, "items": {"$ref": "total.json"}}

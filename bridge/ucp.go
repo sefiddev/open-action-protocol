@@ -233,6 +233,9 @@ func (b *Bridge) ucpCheckout(c *Checkout) map[string]any {
 		"messages": []any{}, "links": []any{map[string]any{"type": "terms_of_service", "url": b.storeOrigin()}},
 		"payment": map[string]any{"instruments": []any{}},
 	}
+	if t := mappedTotals(c, false); t != nil {
+		out["totals"] = t // the store's own discount, delivery and tax lines (DCP §9.3)
+	}
 	if c.Buyer != (Buyer{}) {
 		out["buyer"] = map[string]any{"email": c.Buyer.Email, "first_name": c.Buyer.Name, "phone_number": c.Buyer.Phone}
 	}

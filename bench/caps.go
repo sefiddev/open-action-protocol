@@ -41,9 +41,9 @@ import (
 // the capability run's own ports, apart from the speed run's
 const (
 	capUCP, capUCPSigned, capACP, capMCP, capDCP, capImpostor = 18441, 18442, 18443, 18444, 18445, 18446
-	capACPSigned                                            = 18450
-	capBox                                                  = 18500 // + the backend's last two digits
-	capAgent                                                = 19441
+	capACPSigned                                              = 18450
+	capBox                                                    = 18500 // + the backend's last two digits
+	capAgent                                                  = 19441
 )
 
 // mbox is the middlebox: a TLS-ending reverse proxy that reads, may change, may keep, and may be pointed elsewhere.
@@ -110,7 +110,9 @@ func (m *mbox) reset() {
 }
 
 // replay sends the kept request again through the middlebox, as it was; answers the HTTP status.
-func (m *mbox) replay(hc *http.Client, at string) (int, []byte, error) { return m.replayWith(hc, at, false) }
+func (m *mbox) replay(hc *http.Client, at string) (int, []byte, error) {
+	return m.replayWith(hc, at, false)
+}
 
 // replayWith sends the kept request again; fresh puts a new Idempotency-Key and Request-Id on it, as a middlebox can.
 func (m *mbox) replayWith(hc *http.Client, at string, fresh bool) (int, []byte, error) {
@@ -143,7 +145,7 @@ func (m *mbox) replayWith(hc *http.Client, at string, fresh bool) (int, []byte, 
 var capsCert tls.Certificate
 
 type capRow struct {
-	Proto                              string
+	Proto                                    string
 	Reads, Tampers, Replays, Fresh, Impostor string
 }
 
@@ -269,7 +271,9 @@ func idOf(m map[string]any) string {
 	return ""
 }
 
-func capReplay(hc *http.Client, m *mbox, at string, st *Store) string { return capReplayWith(hc, m, at, st, false) }
+func capReplay(hc *http.Client, m *mbox, at string, st *Store) string {
+	return capReplayWith(hc, m, at, st, false)
+}
 
 func capReplayWith(hc *http.Client, m *mbox, at string, st *Store, fresh bool) string {
 	before := st.Checkouts()

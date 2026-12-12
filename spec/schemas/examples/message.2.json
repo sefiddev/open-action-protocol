@@ -1,0 +1,1 @@
+{"type": "warning", "code": "final_sale", "text": "Final sale: no returns.", "presentation": "disclosure", "path": "$.lines[0]"}
